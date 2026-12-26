@@ -72,6 +72,7 @@ class UnlockDatabase(Adw.Bin):
 
         self.fprint: FingerprintVerifier | None = None
         self.fprint_tries = 0
+        self._fprint_toast: Adw.Toast | None = None
         if gsecrets.config_manager.get_fingerprint_quick_unlock():
             self._map_fingerprint_reader()
 
@@ -89,6 +90,7 @@ class UnlockDatabase(Adw.Bin):
         # at -- alt-tabbing away, or hiding to the tray, leaves the unlock view
         # holding focus exactly as it was.
         self._window_active_handler: int | None = None
+        self._suspending_handler: int | None = None
 
         settings = self.window.application.settings
         settings.connect(
@@ -128,6 +130,12 @@ class UnlockDatabase(Adw.Bin):
                 self._on_window_active_changed,
             )
 
+        if self._suspending_handler is None:
+            self._suspending_handler = self.window.application.connect(
+                "notify::suspending",
+                self._on_suspending_changed,
+            )
+
         self._update_missing_file_banner()
 
         # Arming the reader is otherwise driven by focus entering this view,
@@ -144,11 +152,24 @@ class UnlockDatabase(Adw.Bin):
         if self._window_active_handler is not None:
             self.window.disconnect(self._window_active_handler)
             self._window_active_handler = None
+        if self._suspending_handler is not None:
+            self.window.application.disconnect(self._suspending_handler)
+            self._suspending_handler = None
         self._unmap_fingerprint_reader()
+
+        # The tries start over in do_map(), so what was said about them must not
+        # still be there then. A toast does not time out while it is hidden.
+        self.fingerprint_img.remove_css_class("error")
+        if toast := self._fprint_toast:
+            self._fprint_toast = None
+            toast.dismiss()
 
     def _on_window_active_changed(self, _window, _spec) -> None:
         self._sync_fingerprint_reader()
         self._update_missing_file_banner()
+
+    def _on_suspending_changed(self, _application, _spec) -> None:
+        self._sync_fingerprint_reader()
 
     def on_enter(self, _user_data):
         if self.database_manager and self.database_manager.password != "":
@@ -431,6 +452,11 @@ class UnlockDatabase(Adw.Bin):
         if not self.get_mapped() or not self.window.is_active():
             return False
 
+        # A verification left running through a suspend can leave the reader
+        # unusable for the whole system; see fingerprint_verifier._SleepGuard.
+        if self.window.application.suspending:
+            return False
+
         if not self.database_manager or self.database_manager.password == "":
             logging.debug("Quick unlock disabled as no password is available.")
             return False
@@ -477,6 +503,11 @@ class UnlockDatabase(Adw.Bin):
             verifier.disconnect()
 
             self.fingerprint_img.props.visible = False
+
+            # Focus may have left and come back in the meantime. Whatever asked
+            # for the reader then was ignored, as it was still claimed.
+            if verifier is self.fprint and self._fingerprint_wanted():
+                self._start_fingerprint_reader()
 
         app = Gio.Application.get_default()
         app.create_asyncio_task(disconnect())
@@ -542,10 +573,14 @@ class UnlockDatabase(Adw.Bin):
                 return
 
             status = await verifier.verify_start()
-            if not status:
+            # A start declined because the window is no longer in front is not
+            # a refusal: the reader comes back when the window does.
+            if not status and self._fingerprint_wanted():
                 # in case fingerprint sensor itself refuses
                 self.fingerprint_img.add_css_class("error")
-                self.window.send_notification(_("Please unlock using the password."))
+                self._fprint_toast = self.window.send_notification(
+                    _("Please unlock using the password."),
+                )
                 logging.debug(
                     "Retry after verify-no-match failed. Fingerprint disabled.",
                 )
@@ -553,7 +588,7 @@ class UnlockDatabase(Adw.Bin):
         if self.fprint_tries >= self.FPRINT_MAX_TRIES:
             # at most 3 tries for unlocking with the fingerprint sensor
             self.fingerprint_img.add_css_class("error")
-            self.window.send_notification(
+            self._fprint_toast = self.window.send_notification(
                 _("Maximum tries reached. Please unlock using the password."),
             )
             if fprint := self.fprint:

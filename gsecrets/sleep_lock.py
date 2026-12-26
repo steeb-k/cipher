@@ -173,6 +173,10 @@ class SleepLock:
         # (connection, sender, path, interface, signal, parameters, user_data)
         going_to_sleep = args[5][0]
 
+        # Before locking: the unlock screen that brings up must not take the
+        # fingerprint reader just as the machine goes down.
+        self._application.suspending = going_to_sleep
+
         if not going_to_sleep:
             # Coming back up. The inhibitor was dropped on the way down, so take
             # it again ready for the next suspend.

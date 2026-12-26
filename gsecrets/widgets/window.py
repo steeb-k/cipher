@@ -75,9 +75,10 @@ class Window(Adw.ApplicationWindow):
         if self.application.development_mode is True:
             gsecrets.config_manager.set_development_backup_mode(True)
 
-    def send_notification(self, notification: str) -> None:
+    def send_notification(self, notification: str) -> Adw.Toast:
         toast = Adw.Toast.new(notification)
         self.toast_overlay.add_toast(toast)
+        return toast
 
     def _on_show_message(self, _provider, label):
         self.show_banner(label)

@@ -7,7 +7,7 @@ import signal
 from gettext import gettext as _
 
 from gi.events import GLibEventLoopPolicy
-from gi.repository import Adw, Gio, GLib, Gtk, GtkSource
+from gi.repository import Adw, Gio, GLib, GObject, Gtk, GtkSource
 
 from gsecrets import autostart, config_manager, const
 from gsecrets.browser import native_host
@@ -24,6 +24,9 @@ class Application(Adw.Application):
     development_mode = const.IS_DEVEL
     application_id = const.APP_ID
     settings = Gio.Settings.new(application_id)
+
+    # Whether the machine is on its way down, as told by SleepLock.
+    suspending = GObject.Property(type=bool, default=False)
 
     def __init__(self, *args, **_kwargs):
         super().__init__(

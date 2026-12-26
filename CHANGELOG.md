@@ -2,6 +2,21 @@
 
 All notable changes to this project will be documented in this file.
 
+## 0.9.2 - 2026-12-26
+- Locking a safe no longer uses up the three fingerprint tries by itself.
+  The unlock screen asked for the fingerprint reader twice as it appeared,
+  the second request interrupted the first, and the reader reports an
+  interrupted check the same way as a wrong finger. The screen said the
+  maximum number of tries was reached before a finger had touched the reader
+- A fingerprint accepted for another program, such as sudo or the screen
+  lock, no longer unlocks the safe. The reader announces every result to
+  every program, and Cipher went on listening after it had given the reader
+  up. Only the result of a check Cipher itself started counts now
+- The notice to unlock with the password goes away with the unlock screen
+  instead of still showing when the window comes back and the fingerprint
+  reader works again
+- The fingerprint reader is left alone while the computer is going to sleep
+
 ## 0.9.1 - 2026-12-26
 - A safe changed by another device no longer loses passwords. Cipher used to
   keep showing the copy it read when the safe was unlocked, and on the next

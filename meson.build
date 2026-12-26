@@ -1,6 +1,6 @@
 project(
   'secrets',
-  version: '0.9.1',
+  version: '0.9.2',
   meson_version: '>= 1.7',
   license: 'GPL-3.0-only',
 )

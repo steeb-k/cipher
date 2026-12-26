@@ -245,6 +245,8 @@ class FingerprintVerifier:
         self._can_verify = can_verify
 
         self._is_claimed = False
+        # Whether a verification of ours is running and has yet to report.
+        self._awaiting_result = False
         self._device_proxy = None
         self._signal = None
 
@@ -347,6 +349,12 @@ class FingerprintVerifier:
         if self._can_verify is not None and not self._can_verify():
             logging.debug("Not claiming the fingerprint device: owner declined")
             return False
+
+        # Showing the unlock screen asks for the reader more than once, as it is
+        # mapped and again as it takes focus. Claiming a second time would only
+        # interrupt the verification the first one started.
+        if self._awaiting_result:
+            return True
 
         global _claim_holder  # noqa: PLW0603
 
@@ -482,6 +490,8 @@ class FingerprintVerifier:
                 raise err from None
 
     async def _release_device(self) -> None:
+        # Releasing interrupts a running verification; see _signal_handler.
+        self._awaiting_result = False
         if self._device_proxy:
             await self._device_proxy.call(
                 "Release",
@@ -493,6 +503,8 @@ class FingerprintVerifier:
 
     async def _verify_start(self) -> None:
         if self._device_proxy:
+            # Before the call, as a result may arrive ahead of its reply.
+            self._awaiting_result = True
             await self._device_proxy.call(
                 "VerifyStart",
                 GLib.Variant("(s)", ("any",)),
@@ -502,6 +514,7 @@ class FingerprintVerifier:
             )
 
     async def _verify_stop(self) -> None:
+        self._awaiting_result = False
         if self._device_proxy:
             await self._device_proxy.call(
                 "VerifyStop",
@@ -528,12 +541,22 @@ class FingerprintVerifier:
         if signal != "VerifyStatus" or len(args) != VERIFY_STATUS_TUPLE:
             return
 
+        # fprintd reports a verification that was interrupted, by VerifyStop or
+        # by Release, as verify-no-match: exactly what a wrong finger looks
+        # like. It also sends every result to everyone, so one meant for sudo or
+        # the screen lock arrives here as well. Neither is an answer to anything
+        # asked here.
+        if not self._awaiting_result:
+            return
+
         result, done = cast(tuple[str, bool], args)  # see mypy/issues/1178
 
         if result in self.retry_results and not done:
             self.on_retry()
 
         if done:
+            self._awaiting_result = False
+
             if result != "verify-disconnected":
                 app = Gio.Application.get_default()
                 app.create_asyncio_task(self.verify_stop())

@@ -63,6 +63,13 @@ test(
 )
 
 test(
+  'Test Fingerprint',
+  python_bin,
+  args: files('fingerprint_check.py'),
+  env: envs,
+)
+
+test(
   'Test Native Host',
   python_bin,
   args: files('native_host_check.py'),
