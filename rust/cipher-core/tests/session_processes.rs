@@ -78,7 +78,7 @@ fn worker() {
             0..=3 => {
                 count += 1;
                 let word = format!("w{seed}-{count}");
-                let shared = next(&mut state) % 2 == 0;
+                let shared = next(&mut state).is_multiple_of(2);
                 session
                     .edit(|safe| {
                         if shared {

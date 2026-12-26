@@ -75,6 +75,8 @@ pub struct Faults {
     /// Replace, then say it may not be durable.
     pub unconfirmed: bool,
     pub fail_copies: bool,
+    /// Write only half of a copy and say that all is well.
+    pub garble_copies: bool,
     /// Report the same signature whatever the file holds, as a file system
     /// with coarse times might.
     pub frozen_signature: bool,
@@ -158,7 +160,9 @@ impl Storage for Faulty {
         if self.faults.lock().unwrap().fail_copies {
             return Err(broken());
         }
-        self.file.write_copy(kind, contents, replacing)
+        let garble = self.faults.lock().unwrap().garble_copies;
+        let length = contents.len() / if garble { 2 } else { 1 };
+        self.file.write_copy(kind, &contents[..length], replacing)
     }
 
     fn copies(&self, kind: CopyKind) -> io::Result<Vec<String>> {

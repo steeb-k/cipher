@@ -122,19 +122,24 @@ pub fn emit_with(safe: &mut Safe, name: &str, password: &str) {
     let file = safe.serialize(KdfSeed::Keep).unwrap();
     safe.verify_written(&file, &Credentials::password(password))
         .unwrap();
+    emit_file(&file, name, password);
+}
+
+/// [`emit`] for a file that is written already.
+pub fn emit_file(file: &[u8], name: &str, password: &str) {
     let Some(out) = out_dir() else {
         return;
     };
     let out = out.join("model").join(name);
     std::fs::create_dir_all(&out).unwrap();
     let path = out.join(format!("{name}.kdbx"));
-    std::fs::write(&path, &file).unwrap();
+    std::fs::write(&path, file).unwrap();
     let list = serde_json::json!([{
         "original": path, "rewritten": path, "password": password,
         "key_file": null, "seed_rotated": false,
     }]);
     std::fs::write(out.join("list.json"), list.to_string()).unwrap();
-    let again = Safe::open(&file, Credentials::password(password)).unwrap();
+    let again = Safe::open(file, Credentials::password(password)).unwrap();
     let expected = serde_json::json!({
         "file": path,
         "password": password,

@@ -210,6 +210,10 @@ fn run(seed: u64) {
         assert_eq!(contents(s.safe().unwrap()), found, "seed {seed}");
         assert!(!s.is_dirty(), "seed {seed}");
     }
+    if seed < 10 {
+        let name = format!("session-random-{seed}");
+        emit_file(&std::fs::read(&path).unwrap(), &name, PASSWORD);
+    }
     // Recovery copies are either merged in and removed, or still to be merged.
     let (last, unlocked) = cipher_core::Session::open(Faulty::new(&path), credentials()).unwrap();
     assert!(unlocked.unmerged.is_empty(), "seed {seed}");

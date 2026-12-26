@@ -550,6 +550,110 @@ fn a_file_that_cannot_be_read_is_not_written() {
     assert!(matches!(s.lock(), Some(ExitOutcome::SetAside(_))));
 }
 
+/// The same for a session that never wrote.
+#[cfg(unix)]
+#[test]
+fn a_file_that_cannot_be_read_may_not_be_the_one_in_memory() {
+    let (_dir, path, mut s) = setup("unreadablelock");
+    set_mode(&path, 0o200);
+    if std::fs::read(&path).is_ok() {
+        eprintln!("skipped: permissions do not apply to this user");
+        return;
+    }
+    assert!(matches!(s.lock(), Some(ExitOutcome::SetAside(_))));
+}
+
+/// Protected values that are not text mean that the file was written wrongly.
+/// Merging would make them permanent.
+#[test]
+fn a_file_with_noise_in_it_is_not_merged() {
+    use cipher_core::xml::{Element, Node, Protected};
+    let (_dir, path, mut s) = setup("noisefile");
+    add(&mut s, "mine");
+    elsewhere(&path, |safe| {
+        let mut value = Element::new("Value");
+        value.attributes.push(("Protected".into(), "True".into()));
+        value.children = vec![Node::Protected(Protected::new(b"\xff\xfe".to_vec()))];
+        let mut string = Element::new("String");
+        string.children.push(Node::Element(value));
+        let root = &mut safe.document_mut().root;
+        root.children.push(Node::Element(string));
+    });
+    let theirs = std::fs::read(&path).unwrap();
+    assert!(matches!(
+        problem(&s.save().status).kind,
+        ProblemKind::Unreadable(OpenError::Damaged(_))
+    ));
+    assert_eq!(std::fs::read(&path).unwrap(), theirs);
+}
+
+/// A copy that is not what was written is no copy: memory is kept.
+#[test]
+fn copies_are_read_back() {
+    let (_dir, path, mut s) = setup("copiesback");
+    add(&mut s, "mine");
+    set(&s, |f| {
+        f.fail_replace = true;
+        f.garble_copies = true;
+    });
+    assert!(matches!(s.lock(), Some(ExitOutcome::NotSaved(_))));
+    assert!(s.is_locked() && s.is_dirty());
+    s.unlock(credentials()).unwrap();
+    assert!(matches!(
+        s.discard_local_changes().status,
+        Status::Failed(_)
+    ));
+    assert_eq!(session_titles(&s), ["a", "mine"]);
+    std::fs::write(&path, b"garbage").unwrap();
+    assert!(matches!(s.overwrite().status, Status::Failed(_)));
+    assert_eq!(std::fs::read(&path).unwrap(), b"garbage");
+}
+
+#[test]
+fn another_safe_in_its_place_is_not_mixed_in() {
+    let (_dir, path, mut s) = setup("anothersafe");
+    create(&path, &["other"]);
+    let theirs = std::fs::read(&path).unwrap();
+    assert!(matches!(
+        problem(&s.poll().status).kind,
+        ProblemKind::Unmergeable(_)
+    ));
+    assert!(matches!(s.save().status, Status::Failed(_)));
+    assert_eq!(std::fs::read(&path).unwrap(), theirs);
+    s.discard_local_changes();
+    assert_eq!(session_titles(&s), ["other"]);
+    assert!(s.problem().is_none() && !s.is_dirty());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_shared_with_a_group_stays_shared() {
+    use std::os::unix::fs::MetadataExt;
+    let (_dir, path, mut s) = setup("group");
+    let own = std::fs::metadata(&path).unwrap().gid();
+    // Any other group this user is in.
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let groups = status.lines().find_map(|line| line.strip_prefix("Groups:"));
+    let other = groups
+        .unwrap_or_default()
+        .split_whitespace()
+        .filter_map(|group| group.parse().ok())
+        .find(|group| *group != own);
+    let Some(other) = other else {
+        eprintln!("skipped: this user is in one group only");
+        return;
+    };
+    if std::os::unix::fs::chown(&path, None, Some(other)).is_err() {
+        eprintln!("skipped: the group cannot be changed");
+        return;
+    }
+    set_mode(&path, 0o640);
+    add(&mut s, "b");
+    save_ok(&mut s);
+    let found = std::fs::metadata(&path).unwrap();
+    assert_eq!((found.gid(), found.mode() & 0o777), (other, 0o640));
+}
+
 #[test]
 fn an_exported_copy_opens() {
     let (_dir, _path, mut s) = setup("export");

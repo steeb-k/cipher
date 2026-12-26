@@ -83,6 +83,7 @@ fn both_changed_are_merged_and_saved() {
     assert_eq!(report.external.unwrap().added.len(), 1);
     assert_eq!(titles(&on_disk(&path)), ["a", "mine", "phone"]);
     assert_eq!(session_titles(&s), ["a", "mine", "phone"]);
+    emit_file(&std::fs::read(&path).unwrap(), "session-merged", PASSWORD);
     assert!(s.problem().is_none());
 }
 
@@ -165,6 +166,7 @@ fn another_password_is_not_overwritten() {
     let file = std::fs::read(&path).unwrap();
     let merged = Safe::open(&file, Credentials::password("new")).unwrap();
     assert_eq!(titles(&merged), ["a", "mine", "more", "phone"]);
+    emit_file(&file, "session-reopened", "new");
     assert!(recoveries(&s).is_empty());
 }
 
@@ -515,6 +517,7 @@ fn credentials_are_changed_with_what_is_pending() {
     assert_ne!(safe.kdf_seed().unwrap(), seed);
     add(&mut s, "after");
     save_ok(&mut s);
+    emit_file(&std::fs::read(&path).unwrap(), "session-credentials", "new");
 }
 
 #[test]
@@ -653,6 +656,7 @@ fn settings_changed_here_survive_a_merge() {
     assert_eq!(safe.cipher().unwrap(), OuterCipher::Aes256);
     assert_eq!(safe.history_max_items(), Some(33));
     assert_eq!(titles(&safe), ["a", "phone"]);
+    emit_file(&std::fs::read(&path).unwrap(), "session-settings", PASSWORD);
 }
 
 const OLD: &[u8] = include_bytes!("data/kdbx31_base.kdbx");
@@ -679,6 +683,7 @@ fn a_3_1_safe_stays_3_1() {
     assert_eq!(s.save().status, Status::Written);
     let safe = Safe::open(&std::fs::read(&path).unwrap(), old_password()).unwrap();
     assert_eq!(safe.version().major, 3);
+    emit_file(&std::fs::read(&path).unwrap(), "session-3.1", "demopass");
     assert!(titles(&safe).contains(&"mine".to_owned()));
     assert!(titles(&safe).contains(&"phone".to_owned()));
 }
@@ -701,6 +706,11 @@ fn a_safe_upgraded_elsewhere_is_merged() {
     assert_eq!(s.save().status, Status::Written);
     let safe = Safe::open(&std::fs::read(&path).unwrap(), old_password()).unwrap();
     assert_eq!(safe.version().major, 4);
+    emit_file(
+        &std::fs::read(&path).unwrap(),
+        "session-upgraded",
+        "demopass",
+    );
     assert!(titles(&safe).contains(&"mine".to_owned()));
 }
 
