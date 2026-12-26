@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## 0.9.0 - 2026-12-25
 - Show the custom icons a database carries, as KeePassXC and KeePass store
   them, instead of falling back to the built-in icon
 - Download a website's icon for an entry from the entry page, fetched from
@@ -14,9 +14,10 @@ All notable changes to this project will be documented in this file.
 - Point project metadata, links and credits at Cipher's own repository. GNOME
   Secrets and its authors are credited in the about dialog as the project
   Cipher is based on
-- Build each tagged release as a Flatpak on GitHub and attach it to the
-  release, where kznjk-flatpak picks it up and publishes it to apps.kznjk.com.
-  Secrets' GitLab CI configuration, which GitHub never ran, is removed
+- Build each tagged release as a Flatpak for x86_64 and aarch64 on GitHub and
+  attach it to the release, where kznjk-flatpak picks it up and publishes it
+  to apps.kznjk.com. Secrets' GitLab CI configuration, which GitHub never
+  ran, is removed
 
 ## 13.0.1 - 2026-05-26
 - Fix app version in meson.build

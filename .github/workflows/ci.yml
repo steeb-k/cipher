@@ -33,8 +33,20 @@ jobs:
         run: printf '%s\n%s\n' "$TITLE" "$BODY" | tools/check-commit-messages -
 
   flatpak:
-    name: Flatpak
-    runs-on: ubuntu-24.04
+    name: Flatpak (${{ matrix.arch }})
+    strategy:
+      # Each architecture on a runner of its own kind: GitHub's arm64 runners
+      # are free for a public repository, and a native build takes minutes
+      # where emulation takes hours. One failing doesn't cancel the other, so
+      # both logs are there to read, but a release needs both.
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     container:
       image: ghcr.io/flathub-infra/flatpak-github-actions:gnome-50
       options: --privileged
@@ -44,18 +56,23 @@ jobs:
       - uses: flatpak/flatpak-github-actions/flatpak-builder@v6
         with:
           manifest-path: flatpak/io.github.steeb_k.Cipher.json
-          bundle: io.github.steeb_k.Cipher.flatpak
+          bundle: io.github.steeb_k.Cipher-${{ matrix.arch }}.flatpak
+          # Given verbatim: the default adds the architecture to the bundle
+          # name a second time.
+          artifact-name: io.github.steeb_k.Cipher-${{ matrix.arch }}.flatpak
+          arch: ${{ matrix.arch }}
           branch: stable
 
       - name: Pack the build repo
         if: startsWith(github.ref, 'refs/tags/v')
-        run: tar -C repo -cf flatpak-build.tar .
+        run: tar -C repo -cf flatpak-build-${{ matrix.arch }}.tar .
 
       - uses: actions/upload-artifact@v7
         if: startsWith(github.ref, 'refs/tags/v')
         with:
-          name: flatpak-build
-          path: flatpak-build.tar
+          name: flatpak-build-${{ matrix.arch }}
+          path: flatpak-build-${{ matrix.arch }}.tar
+          if-no-files-found: error
           retention-days: 7
 
   release:
@@ -68,6 +85,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # The tag is the authority. Software centers take the version and the
+      # notes they show from the newest metainfo release, so a tag without one
+      # would be published under the previous release's.
       - name: Check the tag matches the project version
         env:
           TAG: ${{ github.ref_name }}
@@ -77,11 +97,43 @@ jobs:
             echo "Tag $TAG does not match meson.build version $version." >&2
             exit 1
           fi
+          metainfo=data/org.gnome.World.Secrets.metainfo.xml.in.in
+          newest=$(sed -n 's/^ *<release version="\([^"]*\)".*/\1/p' "$metainfo" | head -n1)
+          if [ "$newest" != "$version" ]; then
+            echo "The newest release in $metainfo is ${newest:-missing}, not $version." >&2
+            exit 1
+          fi
+          # The changelog's section for this version becomes the release notes.
+          awk -v heading="## $version" '
+            index($0, heading " ") == 1 || $0 == heading { found = 1; next }
+            found && /^## / { exit }
+            found { print }
+          ' CHANGELOG.md > notes.md
+          if ! grep -q '[^[:space:]]' notes.md; then
+            echo "CHANGELOG.md has no section for $version." >&2
+            exit 1
+          fi
 
       - uses: actions/download-artifact@v8
         with:
           path: artifacts
           merge-multiple: true
+
+      # The publisher takes one repository per release and publishes every
+      # architecture it finds in it, so the two builds are pulled into one.
+      - name: Merge the build repos
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ostree
+          ostree init --repo=merged --mode=archive-z2
+          for arch in x86_64 aarch64; do
+            mkdir "build-$arch"
+            tar -C "build-$arch" -xf "artifacts/flatpak-build-$arch.tar"
+            ostree pull-local --repo=merged "build-$arch"
+            rm -rf "build-$arch"
+          done
+          ostree refs --repo=merged
+          tar -C merged -cf flatpak-build.tar .
 
       # steeb-k/kznjk-flatpak picks the build up from here, signs it and
       # publishes it to apps.kznjk.com.
@@ -90,14 +142,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
-          sha=$(sha256sum artifacts/flatpak-build.tar | cut -d' ' -f1)
+          sha=$(sha256sum flatpak-build.tar | cut -d' ' -f1)
           printf '{"app_id": "io.github.steeb_k.Cipher", "branch": "stable", "tar_sha256": "%s"}\n' "$sha" \
             > flatpak-build.json
           if ! gh release view "$TAG" > /dev/null 2>&1; then
-            gh release create "$TAG" --verify-tag --title "Cipher ${TAG#v}" --notes ""
+            gh release create "$TAG" --verify-tag --title "Cipher ${TAG#v}" --notes-file notes.md
           fi
-          gh release upload "$TAG" --clobber artifacts/flatpak-build.tar \
-            artifacts/io.github.steeb_k.Cipher.flatpak
+          gh release upload "$TAG" --clobber flatpak-build.tar \
+            artifacts/io.github.steeb_k.Cipher-x86_64.flatpak \
+            artifacts/io.github.steeb_k.Cipher-aarch64.flatpak
           # The json goes last: the publisher waits for it, so it never takes
           # a build whose tarball is still uploading.
           gh release upload "$TAG" --clobber flatpak-build.json
