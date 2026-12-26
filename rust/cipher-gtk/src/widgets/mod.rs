@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Mirrors `gsecrets/widgets/`.
+
+pub mod add_attribute_dialog;
+pub mod add_list_box;
+pub mod attachment_entry_row;
+pub mod attribute_entry_row;
+pub mod browsing_panel;
+pub mod credentials_group;
+pub mod database_settings_dialog;
+pub mod entry_page_icon;
+pub mod entry_page_tag;
+pub mod error_revealer;
+pub mod expiration_date_row;
+pub mod history_row;
+pub mod history_window;
+pub mod locked_headerbar;
+pub mod notes_dialog;
+pub mod osd_progress_bar;
+pub mod password_level_bar;
+pub mod progress_icon;
+pub mod properties_dialog;
+pub mod references_dialog;
+pub mod window;

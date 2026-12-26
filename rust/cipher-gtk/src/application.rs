@@ -1,0 +1,276 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! `gsecrets/application.py`.
+
+use std::ops::ControlFlow;
+use std::path::Path;
+
+use adw::prelude::*;
+use gettextrs::gettext;
+use gtk::{gio, glib};
+
+use crate::config;
+use crate::config_manager;
+use crate::password_generator_dialog::PasswordGeneratorDialog;
+use crate::widgets::window::Window;
+
+/// The accelerators of `Application.add_global_accelerators`. `app.shortcuts`
+/// and its accelerator come from libadwaita.
+pub const ACCELERATORS: &[(&str, &str)] = &[
+    ("app.quit", "<Control>q"),
+    ("app.new-window", "<Control><Shift>n"),
+    ("win.settings", "<Control>comma"),
+    ("win.open_database('')", "<Control>o"),
+    ("win.new_database", "<Control>n"),
+    ("win.db.save", "<Control>s"),
+    ("win.db.search", "<Control>f"),
+    ("win.db.lock", "<Control>l"),
+    ("win.db.add_entry", "<Control>e"),
+    ("win.db.add_group", "<Control>p"),
+    ("win.go_back", "Escape"),
+    ("window.close", "<Control>w"),
+];
+
+/// The application with everything connected, ready to `run`. The resources
+/// must be registered and `i18n::init` called before.
+pub fn build(extra_flags: gio::ApplicationFlags) -> adw::Application {
+    glib::set_application_name(&config::application_name());
+
+    let app = adw::Application::builder()
+        .application_id(config::APP_ID)
+        .flags(gio::ApplicationFlags::HANDLES_OPEN | extra_flags)
+        .resource_base_path(config::RESOURCE_BASE_PATH)
+        .register_session(true)
+        .build();
+
+    app.add_main_option(
+        "debug",
+        glib::Char::from(b'd'),
+        glib::OptionFlags::NONE,
+        glib::OptionArg::None,
+        &gettext("Enable debug logging"),
+        None,
+    );
+
+    app.connect_handle_local_options(|_, options| {
+        crate::logging::init(config::is_devel() || options.contains("debug"));
+        ControlFlow::Continue(())
+    });
+    app.connect_startup(startup);
+    app.connect_activate(activate);
+    app.connect_open(|app, files, _| open(app, files));
+    app.connect_shutdown(shutdown);
+    app
+}
+
+/// `do_startup`.
+fn startup(app: &adw::Application) {
+    crate::ensure_types();
+    gtk::Window::set_default_icon_name(config::APP_ID);
+
+    setup_actions(app);
+    for (action, accel) in ACCELERATORS {
+        app.set_accels_for_action(action, &[accel]);
+    }
+
+    // A request to stop is how a session ending reaches a background
+    // application.
+    for signum in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        on_unix_signal(signum, || {
+            if let Some(app) = gio::Application::default().and_downcast::<adw::Application>() {
+                log::info!("Asked to stop; saving first");
+                save_before_exit(&app);
+                app.quit();
+            }
+        });
+    }
+
+    connect_settings();
+}
+
+/// `GLib.unix_signal_add(GLib.PRIORITY_HIGH, signum, ...)`, which glib-rs does
+/// not wrap. The handler runs once, on the default main context.
+fn on_unix_signal(signum: i32, handler: fn()) {
+    use glib::ffi::{gboolean, gpointer, GDestroyNotify, GSourceFunc, G_PRIORITY_HIGH};
+
+    extern "C" {
+        fn g_unix_signal_add_full(
+            priority: std::ffi::c_int,
+            signum: std::ffi::c_int,
+            handler: GSourceFunc,
+            data: gpointer,
+            notify: GDestroyNotify,
+        ) -> std::ffi::c_uint;
+    }
+
+    unsafe extern "C" fn trampoline(data: gpointer) -> gboolean {
+        // SAFETY: `data` is the `fn()` passed below.
+        let handler: fn() = unsafe { std::mem::transmute::<gpointer, fn()>(data) };
+        handler();
+        glib::ffi::G_SOURCE_REMOVE
+    }
+
+    // SAFETY: the callback matches GSourceFunc, and the data is a function
+    // pointer, which lives forever.
+    unsafe {
+        g_unix_signal_add_full(
+            G_PRIORITY_HIGH,
+            signum,
+            Some(trampoline),
+            handler as gpointer,
+            None,
+        );
+    }
+}
+
+/// The settings that the running application follows. The connections live as
+/// long as the thread's settings object, that is, as long as the application.
+fn connect_settings() {
+    let settings = config_manager::settings();
+
+    // TODO `Application._on_browser_integration_changed`,
+    // `_start_browser_server`, `native_host.register_installed` and
+    // `unregister_installed`: neither the native messaging host nor the browser
+    // socket server exists yet.
+    settings.connect_changed(Some(config_manager::BROWSER_INTEGRATION), |_, _| {
+        log::debug!("TODO: browser integration");
+    });
+
+    // TODO `Application._update_tray_icon` and `tray.TrayIcon`.
+    settings.connect_changed(Some(config_manager::RUN_IN_BACKGROUND), |_, _| {
+        log::debug!("TODO: tray icon");
+    });
+
+    // TODO `Application._on_icon_color_changed`: tells the connected browser.
+    settings.connect_changed(Some(config_manager::ICON_COLOR), |_, _| {
+        log::debug!("TODO: broadcast the icon color");
+    });
+
+    // TODO `sleep_lock.SleepLock` (lock safes before suspend) and
+    // `Application._on_lock_on_suspend_changed`. Locking on session lock is
+    // `UnlockedDatabase`'s.
+    settings.connect_changed(Some(config_manager::LOCK_ON_SUSPEND), |_, _| {
+        log::debug!("TODO: suspend inhibitor");
+    });
+
+    // TODO `autostart.set_enabled`, on changes and once at every start.
+    settings.connect_changed(Some(config_manager::AUTOSTART), |_, _| {
+        log::debug!("TODO: autostart entry");
+    });
+    // GSettings reports changes only for keys that have been read.
+    config_manager::get_browser_integration();
+    config_manager::get_run_in_background();
+    config_manager::get_icon_color();
+    config_manager::get_lock_on_suspend();
+    config_manager::get_autostart();
+}
+
+fn setup_actions(app: &adw::Application) {
+    let quit = gio::ActionEntry::builder("quit")
+        .activate(|app: &adw::Application, _, _| {
+            for window in windows(app) {
+                // Not close(): with running in the background enabled that
+                // would be taken as a request to hide.
+                window.close_for_quit();
+            }
+        })
+        .build();
+    // An application action: the generator needs no safe.
+    let generator = gio::ActionEntry::builder("password_generator")
+        .activate(|app: &adw::Application, _, _| {
+            if let Some(window) = app.active_window() {
+                PasswordGeneratorDialog::default().present(Some(&window));
+            }
+        })
+        .build();
+    let new_window_action = gio::ActionEntry::builder("new-window")
+        .activate(|app: &adw::Application, _, _| {
+            let window = new_window(app);
+            window.invoke_initial_screen();
+            window.present();
+        })
+        .build();
+    app.add_action_entries([quit, generator, new_window_action]);
+}
+
+/// The application's windows of ours.
+pub fn windows(app: &impl IsA<gtk::Application>) -> Vec<Window> {
+    app.windows()
+        .into_iter()
+        .filter_map(|window| window.downcast().ok())
+        .collect()
+}
+
+/// A new window in a group of its own, so that its modal windows do not make
+/// other windows insensitive.
+pub fn new_window(app: &impl IsA<gtk::Application>) -> Window {
+    let group = gtk::WindowGroup::new();
+    let window = Window::new(app);
+    group.add_window(&window);
+    window
+}
+
+/// Whether some window has the safe at `path` unlocked or locked.
+pub fn is_safe_open(app: &impl IsA<gtk::Application>, path: &Path) -> bool {
+    windows(app)
+        .iter()
+        .filter_map(Window::unlocked_safe)
+        .any(|safe| safe.path() == path)
+}
+
+fn save_before_exit(app: &adw::Application) {
+    for window in windows(app) {
+        if let Some(safe) = window.unlocked_safe() {
+            safe.save_before_exit();
+        }
+    }
+}
+
+fn shutdown(app: &adw::Application) {
+    // Whatever is still unsaved by now has no other chance.
+    save_before_exit(app);
+    // TODO `Application.do_shutdown`: stop the tray icon, `SleepLock.stop` and
+    // close the browser server.
+}
+
+/// `do_activate`.
+fn activate(app: &adw::Application) {
+    if let Some(window) = app.active_window() {
+        window.present();
+        return;
+    }
+
+    let window = new_window(app);
+    window.invoke_initial_screen();
+
+    // Only the first activation reaches this point. Without running in the
+    // background there would be nothing to bring the window back with.
+    if config_manager::get_start_minimized() && config_manager::get_run_in_background() {
+        log::debug!("Starting minimized to the tray");
+        return;
+    }
+
+    window.present();
+}
+
+/// `do_open`.
+fn open(app: &adw::Application, files: &[gio::File]) {
+    for file in files {
+        let Some(path) = file.path() else {
+            log::error!("Error: {} has no path", file.uri());
+            continue;
+        };
+        // As in Python, a missing file still gets its unlock page, which says
+        // so and works once the file is back.
+        if !file.query_exists(gio::Cancellable::NONE) {
+            log::error!("Error: File {} does not exist", path.display());
+        }
+
+        if is_safe_open(app, &path) {
+            log::error!("Error: Safe {} is already open", path.display());
+        } else {
+            let window = new_window(app);
+            window.present();
+            window.start_database_opening_routine(&path);
+        }
+    }
+}

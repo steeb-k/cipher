@@ -1,0 +1,37 @@
+[package]
+name = "cipher-gtk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+# The feature floors follow the minimum versions in the top-level meson.build
+# (GTK 4.15.3+, libadwaita 1.8), so the binary does not require anything newer
+# than the Python application does.
+adw = { package = "libadwaita", version = "0.9", features = ["v1_8"] }
+gtk = { package = "gtk4", version = "0.11", features = ["v4_16"] }
+sourceview5 = "0.11"
+# The text domain that GtkBuilder and the code strings share with Python.
+gettext-rs = { version = "0.7", features = ["gettext-system"] }
+getrandom = "0.3"
+libc = "0.2"
+log = "0.4"
+serde_json = "1"
+# The crate that zxcvbn-rs-py 0.2.0 wraps, at the version built into the
+# Python application's wheel, so that scores match exactly.
+zxcvbn = "=3.1.0"
+
+[build-dependencies]
+glib-build-tools = "0.22"
+# Reads the .ui files to derive what the self-check expects.
+roxmltree = "0.21"
+
+[dev-dependencies]
+serde_json = "1"
+
+[[test]]
+name = "shell"
+# GTK must run on the main thread, which the default harness does not give.
+harness = false
