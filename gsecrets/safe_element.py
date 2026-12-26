@@ -13,7 +13,7 @@ from typing import NamedTuple
 from gi.repository import Gio, GLib, GObject, Gtk
 from pyotp import TOTP, parse_uri
 
-from gsecrets import custom_icons
+from gsecrets import custom_icons, merge
 from gsecrets.attributes_model import AttributesModel
 
 if typing.TYPE_CHECKING:
@@ -85,6 +85,11 @@ class SafeElement(GObject.Object):
     _notes = None
     _name = None
 
+    # A new entry nobody has typed anything into yet. It is not worth saving,
+    # and is dropped again if it is left that way.
+    provisional = False
+    _provisional_save_count = 0
+
     def __init__(self, db_manager: DatabaseManager, element: Entry | Group):
         """GObject to handle a safe element.
 
@@ -116,6 +121,7 @@ class SafeElement(GObject.Object):
         Used to tell whenever there have been any changed that should be
         reflected on the main list box or edit page.
         """
+        self.provisional = False
         self._db_manager.is_dirty = True
         self.touch(modify=True)
         self.emit(self.updated)
@@ -134,6 +140,10 @@ class SafeElement(GObject.Object):
         parentgroup = self.parentgroup
 
         self.delete_inner()
+
+        # So that another copy of the safe can tell this was deleted, and a
+        # merge with it does not bring the element back.
+        merge.record_deletion(self._db_manager.db, element._element)  # noqa: SLF001
 
         if self.is_entry:
             self._db_manager.db.delete_entry(element)
@@ -188,6 +198,8 @@ class SafeElement(GObject.Object):
             self._db_manager.db.trash_group(element)
             parentgroup.filter_changed(False)
 
+        merge.record_move(self._db_manager.db, element._element)  # noqa: SLF001
+
         parentgroup.emit_children_changed(1, 0)
 
         # We add the trash bin if it was not present already
@@ -224,6 +236,8 @@ class SafeElement(GObject.Object):
             self._db_manager.db.move_group(self._element, dest.group)
             dest.filter_changed(False)
             old_location.filter_changed(False)
+
+        merge.record_move(self._db_manager.db, self._element._element)  # noqa: SLF001
 
         old_location.emit_children_changed(1, 0)
         dest.emit_children_changed(0, 1)
@@ -512,8 +526,14 @@ class SafeGroup(SafeElement):
         title: str = "",
         username: str = "",
         password: str = "",
+        provisional: bool = False,
     ) -> SafeEntry:
-        """Add a new entry to self."""
+        """Add a new entry to self.
+
+        A provisional entry is one opened for the user to fill in. It does not
+        count as a change to the safe until something is entered, and
+        SafeEntry.discard_if_untouched() removes it again.
+        """
         group = self.group
         force: bool = self._db_manager.check_entry_in_group_exists("", group)
 
@@ -533,7 +553,11 @@ class SafeGroup(SafeElement):
             force_creation=force,
         )
         safe_entry = SafeEntry(self._db_manager, new_entry)
-        self.updated()
+        if provisional:
+            safe_entry.provisional = True
+            safe_entry._provisional_save_count = self._db_manager.save_count
+        else:
+            self.updated()
         self._db_manager.entries.append(safe_entry)
 
         return safe_entry
@@ -661,6 +685,37 @@ class SafeEntry(SafeElement):
         :rtype: Entry
         """
         return self._element
+
+    def retire(self) -> None:
+        """Stop the timer of an entry that is being replaced by a new object."""
+        if self._expired_id:
+            GLib.source_remove(self._expired_id)
+            self._expired_id = None
+
+    def discard_if_untouched(self) -> bool:
+        """Remove a provisional entry nothing was entered into.
+
+        Returns whether the entry was removed.
+        """
+        if not self.provisional:
+            return False
+
+        self.provisional = False
+        found, _pos = self._db_manager.entries.find(self)
+        if not found:
+            return False
+
+        if self._db_manager.save_count != self._provisional_save_count:
+            # Something else was saved while it existed, and it went into the
+            # file along with that. Taking it out again is a change like any
+            # other.
+            self.delete()
+            return True
+
+        self.retire()
+        self.delete_inner()
+        self._db_manager.db.delete_entry(self._element)
+        return True
 
     def duplicate(self) -> None:
         """Duplicate an entry."""
@@ -990,6 +1045,8 @@ class SafeEntry(SafeElement):
     @tags.setter  # type: ignore
     def tags(self, new_tags: dict) -> None:
         self.entry.tags = new_tags
+        self.provisional = False
+        self.touch(modify=True)
         self._db_manager.is_dirty = True
 
     @GObject.Property(type=str, default="")

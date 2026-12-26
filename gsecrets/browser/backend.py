@@ -110,6 +110,18 @@ class ApplicationBackend:
 
         return None
 
+    def _unlocked_database(self, database_manager: DatabaseManager):
+        """The window view that owns a database manager, if any."""
+        for window in self._application.get_windows():
+            unlocked_db = getattr(window, "unlocked_db", None)
+            if (
+                unlocked_db is not None
+                and getattr(unlocked_db, "database_manager", None) is database_manager
+            ):
+                return unlocked_db
+
+        return None
+
     def get_database(self) -> PyKeePass | None:
         database_manager = self._database_manager()
         return database_manager.db if database_manager else None
@@ -377,12 +389,26 @@ class ApplicationBackend:
             logging.warning("Asked to save with no unlocked database")
             return
 
-        # Required: _save_task() returns early when is_dirty is false, so
-        # without this the write is silently skipped and the association is
-        # lost when the safe is locked.
+        # Required: nothing is written while is_dirty is false, so without
+        # this the write is silently skipped and the association is lost when
+        # the safe is locked.
         database_manager.is_dirty = True
 
         future: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+
+        unlocked_db = self._unlocked_database(database_manager)
+        if unlocked_db is not None and hasattr(unlocked_db, "synchronize"):
+            # The same path every other save takes, so that a file another
+            # device changed in the meantime is merged with, not overwritten.
+            def on_done(saved: bool) -> None:
+                if not saved:
+                    logging.error("Saving after a browser request failed")
+                if not future.done():
+                    future.set_result(saved)
+
+            unlocked_db.synchronize(save=True, on_done=on_done)
+            await future
+            return
 
         def on_saved(manager: DatabaseManager, result: Gio.AsyncResult) -> None:
             try:

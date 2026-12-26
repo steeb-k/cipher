@@ -49,6 +49,20 @@ test(
 )
 
 test(
+  'Test Merge',
+  python_bin,
+  args: files('merge_check.py'),
+  env: envs,
+)
+
+test(
+  'Test Safe Sync',
+  python_bin,
+  args: files('safe_sync_check.py'),
+  env: envs,
+)
+
+test(
   'Test Native Host',
   python_bin,
   args: files('native_host_check.py'),

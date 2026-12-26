@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import signal
 from gettext import gettext as _
 
 from gi.events import GLibEventLoopPolicy
@@ -13,7 +14,6 @@ from gsecrets.browser import native_host
 from gsecrets.browser.backend import ApplicationBackend
 from gsecrets.browser.server import BrowserServer
 from gsecrets.password_generator_dialog import PasswordGeneratorDialog
-from gsecrets.recent_manager import RecentManager
 from gsecrets.sleep_lock import SleepLock
 from gsecrets.tray import TrayIcon
 from gsecrets.widgets.mod import load_widgets
@@ -65,8 +65,11 @@ class Application(Adw.Application):
 
         load_widgets()
 
-        recents = RecentManager()
-        self.create_asyncio_task(recents.clean_non_existent())
+        # A request to stop is how a session ending reaches a background
+        # application. Saving first is the difference between losing the last
+        # edits and not.
+        for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            GLib.unix_signal_add(GLib.PRIORITY_HIGH, signum, self._on_stop_signal)
 
         self.settings.connect(
             f"changed::{config_manager.BROWSER_INTEGRATION}",
@@ -142,7 +145,25 @@ class Application(Adw.Application):
             self._tray_icon = None
             tray.stop()
 
+    def _save_before_exit(self) -> None:
+        for window in self.get_windows():
+            try:
+                if unlocked_db := getattr(window, "unlocked_db", None):
+                    unlocked_db.save_before_exit()
+            except Exception:  # noqa: BLE001
+                # One safe failing must not keep the next from being saved.
+                logging.exception("Could not save a safe before exiting")
+
+    def _on_stop_signal(self) -> int:
+        logging.info("Asked to stop; saving first")
+        self._save_before_exit()
+        self.quit()
+        return GLib.SOURCE_REMOVE
+
     def do_shutdown(self):  # pylint: disable=arguments-differ
+        # Whatever is still unsaved by now has no other chance.
+        self._save_before_exit()
+
         if tray := self._tray_icon:
             self._tray_icon = None
             tray.stop()

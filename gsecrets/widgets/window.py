@@ -17,7 +17,6 @@ from gsecrets.recent_manager import RecentManager
 from gsecrets.save_dialog import SaveDialog
 from gsecrets.settings_dialog import SettingsDialog
 from gsecrets.unlock_database import UnlockDatabase
-from gsecrets.widgets.quit_conflict_dialog import QuitConflictDialog
 
 
 @Gtk.Template(resource_path="/org/gnome/World/Secrets/gtk/window.ui")
@@ -134,8 +133,12 @@ class Window(Adw.ApplicationWindow):
             gfile: Gio.File = Gio.File.new_for_uri(uri)
             recents = RecentManager()
             recent_uris = [f.get_uri() for f in recents]
-            if gfile.query_exists() and uri in recent_uris:
-                filepath = gfile.get_path()
+            # Whether or not the file can be found right now. A synced folder
+            # or a removable drive is often not there yet when the session
+            # starts, and offering to create a new safe instead reads as the
+            # old one being gone. The unlock page says when the file is
+            # missing and works as soon as it is back.
+            if uri and uri in recent_uris and (filepath := gfile.get_path()):
                 logging.debug("Opening last opened database: %s", filepath)
                 self.start_database_opening_routine(filepath)
                 return
@@ -372,16 +375,24 @@ class Window(Adw.ApplicationWindow):
         explicit quit as a request to hide and there would be no way to exit at
         all with the setting on.
         """
+        # A window with a dialog open answers close() by closing the dialog
+        # and nothing else, so a quit asked for from the tray would be spent
+        # on a dialog the user may not even be looking at.
+        for _attempt in range(8):
+            dialog = self.props.visible_dialog
+            if dialog is None or not dialog.force_close():
+                break
+
         self._quitting = True
         self.close()
 
     def force_close(self):
         """Method to close a window with unsaved changes.
 
-        Should only be called from SaveDialog and QuitConflictDialog.
+        Should only be called from SaveDialog and UnsavedChangesDialog.
         """
         if unlocked_db := self.unlocked_db:
-            unlocked_db.database_manager.is_dirty = False
+            unlocked_db.database_manager.mark_clean()
 
         self._quitting = True
         self.close()
@@ -412,61 +423,45 @@ class Window(Adw.ApplicationWindow):
             logging.debug("Window hidden; still running in the background")
             return True
 
-        if not self.unlocked_db:
+        if not self.unlocked_db or not self.unlocked_db.database_manager.is_dirty:
             self.save_window_size()
             return False
 
-        dbm = self.unlocked_db.database_manager
-        is_database_dirty = dbm.is_dirty
+        # Not closing yet, and perhaps not at all. The flag is put back when
+        # the save went through; left set, a later press of the close button
+        # would quit an application that is meant to stay in the background.
+        quitting = self._quitting
+        self._quitting = False
 
-        def on_save(dbm, result):
-            try:
-                is_saved = dbm.save_finish(result)
-            except GLib.Error:
-                logging.exception("Could not save Safe")
-                self.show_quit_confirmation_dialog()
+        if gsecrets.config_manager.get_save_automatically():
+            self.save_and_close(quitting)
+        else:
+            save_dialog = SaveDialog(self, quitting)
+            save_dialog.present(self)
+
+        return True
+
+    def save_and_close(self, quitting: bool, attempts: int = 3) -> None:
+        """Save what is unsaved, then close; say why if it cannot be saved."""
+        unlocked_db = self.unlocked_db
+        if unlocked_db is None:
+            self._quitting = quitting
+            self.close()
+            return
+
+        def on_done(saved: bool) -> None:
+            if saved:
+                self._quitting = quitting
+                self.close()
+            elif unlocked_db.problem is None and attempts > 1:
+                # Something was changed while the save was being written.
+                self.save_and_close(quitting, attempts - 1)
             else:
-                if is_saved:
-                    self.close()
-                else:
-                    # This shouldn't happen
-                    self.show_quit_confirmation_dialog()
+                if not self.props.visible:
+                    self.present()
+                unlocked_db.present_unsaved_dialog(quitting=True)
 
-        def on_check_file_changes(dbm, result):
-            try:
-                conflicts = dbm.check_file_changes_finish(result)
-            except GLib.Error:
-                logging.exception("Could not monitor file changes")
-                self.send_notification(_("Could not save safe"))
-            else:
-                if conflicts:
-                    dialog = QuitConflictDialog(self, dbm, on_save)
-                    dialog.present()
-                elif gsecrets.config_manager.get_save_automatically():
-                    self.unlocked_db.database_manager.save_async(on_save)
-                else:
-                    save_dialog = SaveDialog(self)
-                    save_dialog.present(self)
-
-        if is_database_dirty:
-            dbm.check_file_changes_async(on_check_file_changes)
-            return True
-
-        self.save_window_size()
-        return False
-
-    def show_quit_confirmation_dialog(self):
-        def on_discard(self, _dialog, _response):
-            self.force_close()
-
-        # TODO Set the body of the message based on the error kind.
-        dialog = Adw.AlertDialog.new(_("Could not save Safe"), None)
-        dialog.add_response("discard", _("_Quit Without Saving"))
-        dialog.add_response("cancel", _("_Don't Quit"))
-        dialog.set_response_appearance("discard", Adw.ResponseAppearance.DESTRUCTIVE)
-        dialog.set_default_response("cancel")
-        dialog.connect("response::discard", on_discard)
-        dialog.present(self)
+        unlocked_db.synchronize(save=True, on_done=on_done)
 
     def do_unrealize(self):  # pylint: disable=arguments-differ
         if self.unlocked_db:
@@ -510,6 +505,8 @@ class Window(Adw.ApplicationWindow):
         actions = [
             "db.save",
             "db.save_dirty",
+            "db.save_copy",
+            "db.merge",
             "db.lock",
             "db.add_entry",
             "db.add_group",
@@ -570,6 +567,10 @@ class Window(Adw.ApplicationWindow):
             action_db.undo_attribute_delete()
         elif name in ["db.save", "db.save_dirty"]:
             action_db.save_database()
+        elif name == "db.save_copy":
+            action_db.save_copy()
+        elif name == "db.merge":
+            action_db.merge_from_file()
         elif name in ["db.add_entry", "db.add_group"]:
             if action_db.props.database_locked or action_db.props.selection_mode:
                 return

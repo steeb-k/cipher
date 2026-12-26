@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import json
 import logging
+import threading
 from pathlib import Path
 from time import perf_counter
 
@@ -12,6 +13,7 @@ from pykeepass import PyKeePass
 from pykeepass.exceptions import CredentialsError
 
 import gsecrets.config_manager as config
+from gsecrets import merge
 from gsecrets.err import ErrorType, error, generic_error
 from gsecrets.recent_manager import RecentManager
 from gsecrets.safe_element import SafeEntry, SafeGroup
@@ -22,6 +24,17 @@ from gsecrets.utils import LazyValue, compare_passwords
 # priority.
 PRIORITY = GLib.PRIORITY_HIGH_IDLE + 25
 BATCH_SIZE: int = 10
+
+FILE_ATTRIBUTES = ",".join(
+    (
+        Gio.FILE_ATTRIBUTE_STANDARD_SIZE,
+        Gio.FILE_ATTRIBUTE_TIME_MODIFIED,
+        Gio.FILE_ATTRIBUTE_TIME_MODIFIED_USEC,
+    )
+)
+
+# What identifies one version of the file: its size and modification time.
+FileSignature = tuple[int, int, int]
 
 
 class DatabaseManager(GObject.Object):
@@ -42,13 +55,24 @@ class DatabaseManager(GObject.Object):
     # self.db contains a `PyKeePass` database
     _elements_loaded = False
     password_try = ""
-    _is_dirty = False  # Does the database need saving?
     save_running = False
     _opened = False
 
-    # Used for checking if there are changes in the file.
-    file_size: int | None = None
-    file_mtime: int | None = None
+    # The version of the file that the copy in memory came from or was last
+    # written as. A file that no longer matches was changed by something else.
+    file_signature: FileSignature | None = None
+    # The version of the file seen by the most recent check.
+    seen_signature: FileSignature | None = None
+
+    # Counts changes made in memory, so a save can tell whether anything was
+    # changed while it was writing.
+    _generation = 0
+    _saved_generation = 0
+    # Counts completed writes.
+    save_count = 0
+
+    # True while the lists of entries and groups are being replaced wholesale.
+    rebuilding = False
 
     # Only used for setting the credentials to their actual values in case of
     # errors.
@@ -64,6 +88,11 @@ class DatabaseManager(GObject.Object):
     # To be emitted when the elements list model needs to be re sorted.
     sorting_changed = GObject.Signal(arg_types=(bool,))
 
+    # Emitted after every entry and group was replaced by a new object, because
+    # the file was loaded again or merged with. Anything held from before is
+    # stale and has to be looked up again by UUID.
+    reloaded = GObject.Signal()
+
     def __init__(self, key_providers: list, database_path: str) -> None:
         """Initialize the database handling logic.
 
@@ -77,6 +106,13 @@ class DatabaseManager(GObject.Object):
         self._key_providers = key_providers
         self._path = database_path
         self.db: PyKeePass = None
+
+        self._save_lock = threading.Lock()
+        self.connect("notify::is-dirty", self._on_is_dirty_notify)
+
+    def _on_is_dirty_notify(self, _dbm, _pspec):
+        if self.is_dirty:
+            self._generation += 1
 
     def unlock_async(
         self,
@@ -103,20 +139,12 @@ class DatabaseManager(GObject.Object):
                 return
 
             try:
-                db = PyKeePass(
-                    self.path,
-                    password,
-                    io.BytesIO(composition_key) if composition_key else None,
-                )
-            except CredentialsError:
-                err = error(ErrorType.CREDENTIALS_ERROR)
-                task.return_error(err)
-            except Exception as err:  # pylint: disable=broad-except
-                err = generic_error(str(err))
+                db, signature = self._read(self._path, password, composition_key)
+            except GLib.Error as err:
                 task.return_error(err)
             else:
                 self.composition_key = composition_key
-                self._update_file_monitor()
+                self.file_signature = signature
                 task.return_value(db)
 
         task = Gio.Task.new(self, None, callback)
@@ -134,6 +162,9 @@ class DatabaseManager(GObject.Object):
         logging.debug("Opening of safe %s was successful", self.path)
 
         if not self._elements_loaded:
+            # The root group is wanted before the lists below have loaded.
+            self.root = SafeGroup(self, db.root_group)
+
             now = perf_counter()
             GLib.idle_add(self._load_groups, now, priority=PRIORITY)
             GLib.idle_add(self._load_entries, now, priority=PRIORITY)
@@ -155,7 +186,8 @@ class DatabaseManager(GObject.Object):
         to_load = min(BATCH_SIZE, total - n_loaded)
 
         groups = [
-            SafeGroup(self, g) for g in self.db.groups[n_loaded : n_loaded + to_load]
+            self.root if self.root and g.is_root_group else SafeGroup(self, g)
+            for g in self.db.groups[n_loaded : n_loaded + to_load]
         ]
         self.groups.splice(n_loaded, 0, groups)
 
@@ -198,50 +230,98 @@ class DatabaseManager(GObject.Object):
         task.run_in_thread(self._save_task)
 
     def _save_task(self, task, _obj, _data, _cancellable):
-        if self.save_running:
-            task.return_boolean(False)
-            logging.debug("Save already running")
-            return
+        # One write at a time. A save asked for while another is running waits
+        # and then writes whatever was changed in the meantime, where it used to
+        # give up and leave the safe marked as saved.
+        with self._save_lock:
+            if not self.is_dirty or self._generation == self._saved_generation:
+                task.return_boolean(False)
+                logging.debug("Safe has nothing to save")
+                return
 
-        if not self.is_dirty:
-            task.return_boolean(False)
-            logging.debug("Safe is not dirty")
-            return
-
-        logging.debug("Saving database %s", self.path)
-        self.save_running = True
-
-        with io.BytesIO() as buf:
+            logging.debug("Saving database %s", self.path)
+            self.save_running = True
             try:
-                self.db.save(buf)
-            except Exception as err:  # pylint: disable=broad-except
-                err = generic_error(str(err))
-                task.return_error(err)
-            else:
-                flags = Gio.FileCreateFlags.NONE
-                gfile = Gio.File.new_for_path(self._path)
-                contents = buf.getvalue()
-                try:
-                    gfile.replace_contents(contents, None, False, flags, None)
-                except GLib.Error as err:  # pylint: disable=broad-except
-                    task.return_error(err)
-                else:
-                    self._update_file_monitor()
-                    task.return_boolean(True)
+                self._write(task)
+            finally:
+                self.save_running = False
+
+    def _write(self, task):
+        generation = self._generation
+        try:
+            contents = self.serialize()
+        except Exception as err:  # pylint: disable=broad-except
+            task.return_error(generic_error(str(err)))
+            return
+
+        gfile = Gio.File.new_for_path(self._path)
+        try:
+            gfile.replace_contents(
+                contents, None, False, Gio.FileCreateFlags.NONE, None
+            )
+        except GLib.Error as err:
+            task.return_error(err)
+            return
+
+        self._saved_generation = generation
+        self.save_count += 1
+        self.file_signature = self._query_signature(self._path)
+        task.return_boolean(True)
+
+    def serialize(self) -> bytes:
+        """The database as the bytes of a KDBX file."""
+        with io.BytesIO() as buf:
+            self.db.save(buf)
+            return buf.getvalue()
 
     def save_finish(self, result: Gio.AsyncResult) -> bool:
         """Finish save_async.
 
         Returns whether the safe was saved. Can raise GLib.Error.
         """
-        self.save_running = False
         is_saved = result.propagate_boolean()
+        self._mark_clean_if_saved()
 
-        self.is_dirty = False
         if is_saved:
             logging.debug("Database %s saved successfully", self.path)
 
         return is_saved
+
+    def _mark_clean_if_saved(self) -> None:
+        """Clear the dirty flag unless something changed during the save."""
+        if self._generation == self._saved_generation:
+            if self.is_dirty:
+                self.is_dirty = False
+        else:
+            logging.debug("Safe changed while it was being saved")
+
+    def save_sync(self) -> None:
+        """Write the database now, blocking. Can raise GLib.Error.
+
+        For when the process is about to end and there is no main loop left
+        to finish an asynchronous save.
+        """
+        with self._save_lock:
+            generation = self._generation
+            try:
+                contents = self.serialize()
+            except Exception as err:  # pylint: disable=broad-except
+                raise generic_error(str(err)) from err
+
+            gfile = Gio.File.new_for_path(self._path)
+            gfile.replace_contents(
+                contents, None, False, Gio.FileCreateFlags.NONE, None
+            )
+            self._saved_generation = generation
+            self.save_count += 1
+            self.file_signature = self._query_signature(self._path)
+
+        self._mark_clean_if_saved()
+
+    def mark_clean(self) -> None:
+        """Forget unsaved changes, as when the user chooses to discard them."""
+        self._saved_generation = self._generation
+        self.is_dirty = False
 
     def set_credentials_async(
         self,
@@ -274,7 +354,6 @@ class DatabaseManager(GObject.Object):
         task.run_in_thread(set_credentials_task)
 
     def set_credentials_finish(self, result):
-        self.save_running = False
         try:
             is_saved = result.propagate_boolean()
         except GLib.Error:
@@ -282,7 +361,7 @@ class DatabaseManager(GObject.Object):
 
             raise
 
-        self.is_dirty = False
+        self._mark_clean_if_saved()
         if is_saved:
             logging.debug("Credentials changed successfully")
 
@@ -312,22 +391,61 @@ class DatabaseManager(GObject.Object):
         keyprovider_pairs[uri] = json.dumps(data)
         config.set_last_used_key_provider(keyprovider_pairs)
 
-    def _update_file_monitor(self):
-        """Update the modified time and size of the database.
-
-        This is a blocking operation.
-        """
-        gfile = Gio.File.new_for_path(self._path)
-        attributes = (
-            f"{Gio.FILE_ATTRIBUTE_STANDARD_SIZE},{Gio.FILE_ATTRIBUTE_TIME_MODIFIED}"
-        )
+    @staticmethod
+    def _query_signature(path: str) -> FileSignature | None:
+        """The size and modification time of a file. Blocking."""
+        gfile = Gio.File.new_for_path(path)
         try:
-            info = gfile.query_info(attributes, Gio.FileQueryInfoFlags.NONE, None)
+            info = gfile.query_info(FILE_ATTRIBUTES, Gio.FileQueryInfoFlags.NONE, None)
         except GLib.Error:
             logging.exception("Could not read file size")
-        else:
-            self.file_size = info.get_size()
-            self.file_mtime = info.get_modification_date_time().to_unix()
+            return None
+
+        return DatabaseManager._signature_from_info(info)
+
+    @staticmethod
+    def _signature_from_info(info: Gio.FileInfo) -> FileSignature:
+        return (
+            info.get_size(),
+            info.get_attribute_uint64(Gio.FILE_ATTRIBUTE_TIME_MODIFIED),
+            info.get_attribute_uint32(Gio.FILE_ATTRIBUTE_TIME_MODIFIED_USEC),
+        )
+
+    @staticmethod
+    def _read(
+        path: str,
+        password: str | None,
+        composition_key: bytes | None,
+    ) -> tuple[PyKeePass, FileSignature | None]:
+        """Open a database file. Blocking. Raises GLib.Error.
+
+        The file is read in one go and decrypted from memory, so the size and
+        time noted alongside describe exactly the bytes that were opened.
+        """
+        gfile = Gio.File.new_for_path(path)
+        signature = None
+        try:
+            info = gfile.query_info(FILE_ATTRIBUTES, Gio.FileQueryInfoFlags.NONE, None)
+            signature = DatabaseManager._signature_from_info(info)
+            _success, contents, _etag = gfile.load_contents(None)
+        except GLib.Error as err:
+            if err.matches(Gio.io_error_quark(), Gio.IOErrorEnum.NOT_FOUND):
+                raise error(ErrorType.FILE_NOT_FOUND) from err
+            raise
+
+        try:
+            db = PyKeePass(
+                io.BytesIO(contents),
+                password,
+                io.BytesIO(composition_key) if composition_key else None,
+            )
+        except CredentialsError as err:
+            raise error(ErrorType.CREDENTIALS_ERROR) from err
+        except Exception as err:  # pylint: disable=broad-except
+            raise generic_error(str(err)) from err
+
+        db.filename = path
+        return db, signature
 
     def check_file_changes_async(self, callback: Gio.AsyncReadyCallback) -> None:
         task = Gio.Task.new(self, None, callback)
@@ -335,22 +453,14 @@ class DatabaseManager(GObject.Object):
 
     def _check_file_changes_task(self, task, _obj, _data, _cancellable):
         gfile = Gio.File.new_for_path(self._path)
-        attributes = (
-            f"{Gio.FILE_ATTRIBUTE_STANDARD_SIZE},{Gio.FILE_ATTRIBUTE_TIME_MODIFIED}"
-        )
         try:
-            info = gfile.query_info(attributes, Gio.FileQueryInfoFlags.NONE, None)
+            info = gfile.query_info(FILE_ATTRIBUTES, Gio.FileQueryInfoFlags.NONE, None)
         except GLib.Error as err:
-            err = generic_error(str(err))
+            self.seen_signature = None
             task.return_error(err)
         else:
-            if (
-                self.file_size != info.get_size()
-                or self.file_mtime != info.get_modification_date_time().to_unix()
-            ):
-                task.return_boolean(True)
-            else:
-                task.return_boolean(False)
+            self.seen_signature = self._signature_from_info(info)
+            task.return_boolean(self.file_signature != self.seen_signature)
 
     def check_file_changes_finish(self, result: Gio.AsyncResult) -> bool:
         """Finish check_file_changes_async.
@@ -358,6 +468,173 @@ class DatabaseManager(GObject.Object):
         Returns whether the file was changed, can raise GLib.Error.
         """
         return result.propagate_boolean()
+
+    def file_changed_sync(self) -> bool:
+        """Whether the file differs from the copy in memory. Blocking.
+
+        Raises GLib.Error when the file cannot be examined.
+        """
+        gfile = Gio.File.new_for_path(self._path)
+        info = gfile.query_info(FILE_ATTRIBUTES, Gio.FileQueryInfoFlags.NONE, None)
+        return self.file_signature != self._signature_from_info(info)
+
+    #
+    # Changes made to the file by something else
+    #
+
+    def read_file_async(
+        self,
+        callback: Gio.AsyncReadyCallback,
+        path: str | None = None,
+    ) -> None:
+        """Open a file with this safe's credentials, without adopting it.
+
+        By default the safe's own file, to see what another device wrote to
+        it; or any other copy of the safe, to merge it in.
+        """
+        password = self.db.password
+        composition_key = self.composition_key
+        generation = self._generation
+
+        def read_task(task, _obj, _data, _cancellable):
+            try:
+                db, signature = self._read(path or self._path, password, composition_key)
+            except GLib.Error as err:
+                task.return_error(err)
+            else:
+                task.return_value((db, signature, generation))
+
+        task = Gio.Task.new(self, None, callback)
+        task.run_in_thread(read_task)
+
+    def read_file_finish(
+        self, result: Gio.AsyncResult
+    ) -> tuple[PyKeePass, FileSignature | None, int]:
+        """Finish read_file_async. Can raise GLib.Error.
+
+        Returns the database, the version of the file it was read from, and
+        a token for adopt().
+        """
+        _success, value = result.propagate_value()
+        return value
+
+    def read_file_sync(self) -> tuple[PyKeePass, FileSignature | None]:
+        """Open the safe's own file again. Blocking. Can raise GLib.Error."""
+        return self._read(self._path, self.db.password, self.composition_key)
+
+    def adopt(
+        self,
+        db: PyKeePass,
+        signature: FileSignature | None,
+        token: int | None = None,
+    ) -> bool:
+        """Replace the copy in memory with a database read from the file.
+
+        Refuses, returning False, when something was changed in memory since
+        the file was read: that change would be lost.
+        """
+        if self.is_dirty or (token is not None and token != self._generation):
+            return False
+
+        self.db = db
+        self.file_signature = signature
+        self._rebuild_elements()
+        return True
+
+    def adopt_merged(
+        self,
+        db: PyKeePass,
+        signature: FileSignature | None,
+        token: int | None = None,
+    ) -> merge.MergeResult | None:
+        """Take up the file as it is now, keeping what only this copy has.
+
+        The copy in memory has no unsaved changes, but that does not make it
+        redundant. When a sync client finds a file changed on two devices it
+        keeps one and sets the other aside as a "conflicted copy"; if the one
+        set aside was ours, the file now lacks what was last saved from here
+        and this copy is the only place it still exists where the safe can
+        reach. So the two are merged, and the safe is left needing a save
+        when the file turned out to be missing something.
+
+        Returns None, changing nothing, when something was changed in memory
+        since the file was read; merge_from() is the way then. Otherwise
+        returns what this copy contributed.
+        """
+        if self.is_dirty or (token is not None and token != self._generation):
+            return None
+
+        try:
+            contributed = merge.merge(db, self.db)
+        except merge.MergeError as err:
+            # Nothing unsaved is at stake, so the file simply wins.
+            logging.warning("Could not merge with the changed safe: %s", err)
+            contributed = merge.MergeResult()
+
+        self.db = db
+        self.file_signature = signature
+        self._rebuild_elements()
+        if contributed.target_changed:
+            self.is_dirty = True
+
+        return contributed
+
+    def merge_from(
+        self,
+        other: PyKeePass,
+        signature: FileSignature | None = None,
+    ) -> merge.MergeResult:
+        """Bring another copy's changes into the one in memory.
+
+        Pass the signature when the other copy is the safe's own file as it
+        is now, so that saving afterward is not taken for a conflict with it.
+        Raises merge.MergeError, leaving everything as it was.
+        """
+        result = merge.merge(self.db, other)
+        if signature is not None:
+            self.file_signature = signature
+
+        self._rebuild_elements()
+        # Whatever this side had that the file does not still needs writing.
+        self.is_dirty = True
+        return result
+
+    def _rebuild_elements(self) -> None:
+        """Wrap every entry and group afresh after the database was replaced."""
+        for index in range(self.entries.get_n_items()):
+            self.entries.get_item(index).retire()
+
+        self.rebuilding = True
+        try:
+            self.root = None
+            self.trash_bin = None
+            groups = [SafeGroup(self, group) for group in self.db.groups]
+            entries = [SafeEntry(self, entry) for entry in self.db.entries]
+            self.groups.splice(0, self.groups.get_n_items(), groups)
+            self.entries.splice(0, self.entries.get_n_items(), entries)
+            self._elements_loaded = True
+        finally:
+            self.rebuilding = False
+
+        self.notify("name")
+        self.notify("description")
+        self.emit(self.reloaded)
+
+    def find_entry(self, uuid) -> SafeEntry | None:
+        for index in range(self.entries.get_n_items()):
+            entry = self.entries.get_item(index)
+            if entry.uuid == uuid:
+                return entry
+
+        return None
+
+    def find_group(self, uuid) -> SafeGroup | None:
+        for index in range(self.groups.get_n_items()):
+            group = self.groups.get_item(index)
+            if group.uuid == uuid:
+                return group
+
+        return None
 
     @property
     def password(self) -> str:

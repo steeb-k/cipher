@@ -55,6 +55,14 @@
         <attribute name='action'>win.db.save_dirty</attribute>
       </item>
       <item>
+        <attribute name='label' translatable='yes'>Save a _Copy…</attribute>
+        <attribute name='action'>win.db.save_copy</attribute>
+      </item>
+      <item>
+        <attribute name='label' translatable='yes'>_Merge from File…</attribute>
+        <attribute name='action'>win.db.merge</attribute>
+      </item>
+      <item>
         <attribute name='label' translatable='yes' comments='s'>_Lock</attribute>
         <attribute name='action'>win.db.lock</attribute>
       </item>

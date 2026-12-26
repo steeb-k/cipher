@@ -375,14 +375,14 @@ class DatabaseSettingsDialog(Adw.PreferencesDialog):
             self.add_toast(toast)
         else:
             if conflicts:
-                dialog = Adw.AlertDialog.new(
-                    _("Conflicts While Saving"),
-                    _(
-                        "The safe was modified from somewhere else. Please resolve these conflicts from the main window when saving.",  # noqa: E501
-                    ),
+                # Take up what the other device wrote first; changing the
+                # credentials writes the whole safe.
+                self.unlocked_database.synchronize()
+                self.add_toast(
+                    Adw.Toast.new(
+                        _("The safe was just changed elsewhere. Try again in a moment.")
+                    )
                 )
-                dialog.add_response("ok", _("_OK"))
-                dialog.present(self)
             else:
                 new_password = self.new_password_entry.props.text
                 self.database_manager.set_credentials_async(

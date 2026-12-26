@@ -94,6 +94,13 @@ class BrowsingPanel(Adw.Bin):
         self.selection_model.connect("notify::selected-item", self._on_selected_item)
 
     def _on_selected_item(self, model, _pspec):
+        if (
+            self.unlocked_database.database_manager.rebuilding
+            or self.unlocked_database.restoring
+        ):
+            # Every row is being replaced; the view is put right afterward.
+            return
+
         if element := model.props.selected_item:
             self.unlocked_database.show_edit_page(element)
         else:
@@ -104,6 +111,12 @@ class BrowsingPanel(Adw.Bin):
         self.current_group = group
         self._signals.props.target = group
         self.unlocked_database.props.search_active = False
+        self._filter.props.search = str(group.uuid)
+
+    def rebind_group(self, group):
+        """Follow a group that was replaced by a new object for the same one."""
+        self.current_group = group
+        self._signals.props.target = group
         self._filter.props.search = str(group.uuid)
 
     def set_search(self, query: str | None) -> None:

@@ -10,6 +10,7 @@ class ErrorType(IntEnum):
     UNSUPPORTED_FORMAT = 0
     UNKNOWN = 1
     CREDENTIALS_ERROR = 2
+    FILE_NOT_FOUND = 3
 
     def message(self):
         match self:
@@ -19,6 +20,8 @@ class ErrorType(IntEnum):
                 return "Unknown error"
             case ErrorType.CREDENTIALS_ERROR:
                 return "Invalid credentials"
+            case ErrorType.FILE_NOT_FOUND:
+                return "The file does not exist"
             case _other:
                 msg = "Unrecognized error"
                 raise ValueError(msg)

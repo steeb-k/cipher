@@ -27,6 +27,7 @@ class UnlockDatabase(Adw.Bin):
     __gtype_name__ = "UnlockDatabase"
 
     database_manager: DatabaseManager | None = None
+    _missing_file_banner = False
 
     password_entry = Gtk.Template.Child()
     key_group = Gtk.Template.Child()
@@ -127,6 +128,8 @@ class UnlockDatabase(Adw.Bin):
                 self._on_window_active_changed,
             )
 
+        self._update_missing_file_banner()
+
         # Arming the reader is otherwise driven by focus entering this view,
         # which showing the window again does not do -- leaving the sensor dead
         # until the user clicks into the password field.
@@ -145,6 +148,7 @@ class UnlockDatabase(Adw.Bin):
 
     def _on_window_active_changed(self, _window, _spec) -> None:
         self._sync_fingerprint_reader()
+        self._update_missing_file_banner()
 
     def on_enter(self, _user_data):
         if self.database_manager and self.database_manager.password != "":
@@ -257,6 +261,13 @@ class UnlockDatabase(Adw.Bin):
         try:
             database_manager.unlock_finish(result)
         except GLib.Error as err:
+            if err.matches(QUARK, ErrorType.FILE_NOT_FOUND):
+                # Not a wrong password, and saying so would send the user
+                # looking in the wrong place.
+                self._unlock_failed(_("The safe\u2019s file is not available"))
+                self._update_missing_file_banner()
+                return
+
             if not err.matches(QUARK, ErrorType.CREDENTIALS_ERROR):
                 logging.exception("Could not unlock safe")
 
@@ -284,8 +295,27 @@ class UnlockDatabase(Adw.Bin):
     # Helper Functions
     #
 
-    def _unlock_failed(self) -> None:
-        self.window.send_notification(_("Failed to unlock Safe"))
+    def _update_missing_file_banner(self) -> None:
+        """Say so while the safe's file cannot be found.
+
+        A safe in a synced folder or on a drive that is not there yet would
+        otherwise look like a password that stopped working.
+        """
+        if not self.database_manager or self.database_manager.opened:
+            return
+
+        missing = not Gio.File.new_for_path(self.database_manager.path).query_exists()
+        if missing:
+            self.show_banner(
+                _("This safe\u2019s file cannot be found. It may not have synced yet.")
+            )
+            self._missing_file_banner = True
+        elif self._missing_file_banner:
+            self.close_banner()
+            self._missing_file_banner = False
+
+    def _unlock_failed(self, message: str | None = None) -> None:
+        self.window.send_notification(message or _("Failed to unlock Safe"))
 
         self.password_entry.add_css_class("error")
         self.password_entry.delete_text(0, -1)

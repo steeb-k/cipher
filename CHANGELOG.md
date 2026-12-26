@@ -3,6 +3,38 @@
 All notable changes to this project will be documented in this file.
 
 ## 0.9.1 - 2026-12-26
+- A safe changed by another device no longer loses passwords. Cipher used to
+  keep showing the copy it read when the safe was unlocked, and on the next
+  save offered to write it over the file, which erased whatever the other
+  device had added. Now a changed file is loaded as soon as it is noticed, on
+  unlocking and on returning to the window, and when both sides changed the
+  two are merged: an entry on one side only is kept, an entry changed on both
+  keeps the later version and puts the other in its history, and deletions
+  and moves carry over
+- The same merge protects what a sync client sets aside. When the file is
+  replaced by a version that lacks what was last saved here, as Nextcloud
+  does when it makes a "conflicted copy", the missing entries are put back
+- "Merge from File…" in the safe menu merges any other copy of the safe in,
+  such as a conflicted copy
+- Changes are saved about two seconds after they are made, where they used to
+  wait up to thirty, and are saved when the application is told to stop, as
+  it is when the session ends. Changes that cannot be written at that moment
+  are set aside and merged back the next time the safe is unlocked
+- The "Conflicts While Saving" dialog is gone. It appeared every thirty
+  seconds even with nothing to save, piled up while the window was hidden,
+  kept Quit from working, and offered overwriting as the way forward. When
+  changes cannot be saved a banner says so, and a dialog is shown only on
+  saving or quitting, once, with saving a copy as the suggested answer
+- "Save a Copy…" in the safe menu writes the safe to another file, which is
+  also the way out when its own file can no longer be written
+- A change made while a save was being written is no longer marked as saved
+  without having been
+- Deleted and moved entries are recorded the way other KeePass applications
+  expect, so that merging with their copy does not bring them back
+- Cipher no longer forgets the last safe when its file cannot be found at
+  startup, as with a synced folder or drive that is not ready yet. It opens
+  on the unlock page, says the file is missing, and works once it is back
+- Opening a new entry and leaving it empty no longer adds an entry to the safe
 - Register the native messaging host with the browser whenever browser
   integration is on, and remove it when it is turned off: Firefox, LibreWolf,
   Chromium, Chrome, Brave, Vivaldi and Edge. The Flatpak shipped neither
