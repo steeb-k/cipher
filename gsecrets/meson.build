@@ -9,6 +9,7 @@ conf.set(
 conf.set('NAME', project_name)
 conf.set('PYTHON', python_bin.full_path())
 conf.set('DATA_DIR', DATA_DIR)
+conf.set('BINDIR', bindir)
 conf.set('PROFILE', profile)
 conf.set('APPID', application_id)
 conf.set(
@@ -33,6 +34,15 @@ configure_file(
   configuration: conf,
   install_dir: bindir,
   install: true,
+)
+
+# The native messaging host a browser starts to reach Cipher. Installed beside
+# the application so that an installed Cipher, the Flatpak included, can
+# register it with the browser itself; see gsecrets/browser/native_host.py.
+install_data(
+  join_paths(meson.project_source_root(), 'tools', 'cipher-proxy'),
+  install_dir: bindir,
+  install_mode: 'rwxr-xr-x',
 )
 
 install_subdir(

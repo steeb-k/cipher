@@ -47,3 +47,10 @@ test(
   args: files('icon_download_check.py'),
   env: envs,
 )
+
+test(
+  'Test Native Host',
+  python_bin,
+  args: files('native_host_check.py'),
+  env: envs,
+)

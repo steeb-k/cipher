@@ -7,6 +7,10 @@ and restricts that to our extension ID alone. It is written to a file named
 after our host, so it never touches a manifest belonging to another password
 manager -- notably KeePassXC's org.keepassxc.keepassxc_browser.json.
 
+An installed Cipher registers itself with every browser it knows whenever
+browser integration is on (gsecrets/browser/native_host.py). This script is
+for pointing a browser at the proxy in this checkout while working on it.
+
 Prints the manifest and its destination by default; pass --install to write it.
 """
 
@@ -27,8 +31,10 @@ TARGETS = {
     "chromium": Path.home() / ".config" / "chromium" / "NativeMessagingHosts",
 }
 
-# Firefox keys the allowlist by extension ID; Chromium keys it by origin.
-CHROMIUM_ORIGIN = "chrome-extension://REPLACE_WITH_CHROMIUM_EXTENSION_ID/"
+# Firefox keys the allowlist by extension ID; Chromium keys it by origin. The
+# origin comes from the "key" in Cipher Bridge's Chromium manifest, so it is
+# the same wherever the extension is loaded from.
+CHROMIUM_ORIGIN = "chrome-extension://lgagepfankgfhilohiffgajjgckgleih/"
 
 
 def build_manifest(proxy: Path, browser: str) -> dict:
@@ -74,13 +80,6 @@ def main() -> int:
 
     print(f"destination: {destination}")
     print(json.dumps(manifest, indent=4))
-
-    if args.browser == "chromium":
-        print(
-            "\nNote: Chromium allowlists by extension ID, which is assigned at "
-            f"load time. Replace {CHROMIUM_ORIGIN} before use.",
-            file=sys.stderr,
-        )
 
     if not args.install:
         print("\n(dry run -- pass --install to write it)")

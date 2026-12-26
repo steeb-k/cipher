@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## 0.9.1 - 2026-12-26
+- Register the native messaging host with the browser whenever browser
+  integration is on, and remove it when it is turned off: Firefox, LibreWolf,
+  Chromium, Chrome, Brave, Vivaldi and Edge. The Flatpak shipped neither
+  `cipher-proxy` nor a way to register it, so Cipher Bridge could not connect
+  to a Cipher installed from apps.kznjk.com without a checkout of this
+  repository
+- Chromium and its relatives no longer need the extension's ID filled in by
+  hand: Cipher Bridge now has a fixed one
+- The Flatpak can write to those browsers' native messaging host directories,
+  which is where it registers, and creates them when they are missing
+
 ## 0.9.0 - 2026-12-25
 - Show the custom icons a database carries, as KeePassXC and KeePass store
   them, instead of falling back to the built-in icon

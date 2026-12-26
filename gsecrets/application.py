@@ -9,6 +9,7 @@ from gi.events import GLibEventLoopPolicy
 from gi.repository import Adw, Gio, GLib, Gtk, GtkSource
 
 from gsecrets import autostart, config_manager, const
+from gsecrets.browser import native_host
 from gsecrets.browser.backend import ApplicationBackend
 from gsecrets.browser.server import BrowserServer
 from gsecrets.password_generator_dialog import PasswordGeneratorDialog
@@ -72,6 +73,10 @@ class Application(Adw.Application):
             self._on_browser_integration_changed,
         )
         if config_manager.get_browser_integration():
+            # On every start, not only when the setting is turned on: the
+            # manifest names where this copy is installed, and an update or a
+            # different kind of install can have changed that since.
+            native_host.register_installed()
             self.create_asyncio_task(self._start_browser_server())
 
         # The tray icon follows run-in-background rather than having a setting
@@ -164,6 +169,11 @@ class Application(Adw.Application):
     ) -> None:
         """Start or stop the browser server when the setting is toggled."""
         enabled = config_manager.get_browser_integration()
+        if enabled:
+            native_host.register_installed()
+        else:
+            native_host.unregister_installed()
+
         if enabled and self._browser_server is None:
             self.create_asyncio_task(self._start_browser_server())
         elif not enabled and (server := self._browser_server):

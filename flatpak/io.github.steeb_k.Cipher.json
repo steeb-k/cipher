@@ -7,6 +7,13 @@
     "finish-args": [
         "--device=all",
         "--device=dri",
+        "--filesystem=~/.config/BraveSoftware/Brave-Browser/NativeMessagingHosts:create",
+        "--filesystem=~/.config/chromium/NativeMessagingHosts:create",
+        "--filesystem=~/.config/google-chrome/NativeMessagingHosts:create",
+        "--filesystem=~/.config/microsoft-edge/NativeMessagingHosts:create",
+        "--filesystem=~/.config/vivaldi/NativeMessagingHosts:create",
+        "--filesystem=~/.librewolf/native-messaging-hosts:create",
+        "--filesystem=~/.mozilla/native-messaging-hosts:create",
         "--share=ipc",
         "--share=network",
         "--socket=fallback-x11",
