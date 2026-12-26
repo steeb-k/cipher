@@ -18,8 +18,10 @@ data/gtk/group_page.ui
 data/gtk/group_row.ui
 data/gtk/history_row.ui
 data/gtk/history_window.ui
+data/gtk/icon_color_row.ui
 data/gtk/locked_headerbar.ui
 data/gtk/notes_dialog.ui
+data/gtk/password_generator_dialog.ui
 data/gtk/password_generator_popover.ui
 data/gtk/properties_dialog.ui
 data/gtk/references_dialog.ui
@@ -37,10 +39,13 @@ data/org.gnome.World.Secrets.metainfo.xml.in.in
 gsecrets/application.py
 gsecrets/attachment_delete_dialog.py
 gsecrets/attachment_warning_dialog.py
+gsecrets/browser/backend.py
 gsecrets/create_database.py
 gsecrets/entry_page.py
 gsecrets/entry_row.py
 gsecrets/group_row.py
+gsecrets/icon_color.py
+gsecrets/password_generator_dialog.py
 gsecrets/password_generator_popover.py
 gsecrets/provider/file_provider.py
 gsecrets/provider/pkcs11_provider.py
@@ -49,6 +54,7 @@ gsecrets/recent_files_menu.py
 gsecrets/safe_element.py
 gsecrets/save_dialog.py
 gsecrets/selection_manager.py
+gsecrets/tray.py
 gsecrets/unlock_database.py
 gsecrets/unlocked_database.py
 gsecrets/utils.py

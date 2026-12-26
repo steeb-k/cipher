@@ -16,7 +16,7 @@ see [Origins](#origins) below.
 * ⭐ Create or import KeePass safes
 * 🌐 Fill and save logins in Firefox and Chromium through Cipher Bridge
 * 🖼 Website icons for entries, fetched from the site itself and stored in the safe
-* 🎨 A tray icon that shows the lock state, in a colour of your choosing
+* 🎨 A tray icon that shows the lock state, in a color of your choosing
 * ✨ Assign a color and additional attributes to entries
 * 📎 Add attachments to your encrypted database
 * 🎲 Generate cryptographically strong passwords

@@ -2,7 +2,7 @@
 <interface>
   <template class="IconColorRow" parent="AdwPreferencesGroup">
     <property name="title" translatable="yes">Icon Color</property>
-    <property name="description" translatable="yes">Color of the tray icon and of the browser extension's toolbar icon. A locked safe stays grey either way.</property>
+    <property name="description" translatable="yes">Color of the tray icon and of the browser extension's toolbar icon. A locked safe stays gray either way.</property>
     <child>
       <object class="GtkFlowBox" id="_flowbox">
         <property name="min-children-per-line">4</property>
