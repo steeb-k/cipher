@@ -1,0 +1,8 @@
+default_password = "demopass"
+[files."test_db_kdbx3_with_chacha20_protected_fields.kdbx"]
+password = "password"
+[files."test_db_with_keyfile_xml.kdbx"]
+no_password = true
+key_file = "test_key_xml.key"
+[files."test_db_kdbx4_with_keyfile_v2.kdbx"]
+key_file = "test_db_kdbx4_with_keyfile_v2.keyx"

@@ -1,0 +1,26 @@
+# The Rust rewrite of Cipher. See README.md in this directory.
+[workspace]
+resolver = "2"
+members = ["cipher-core", "cipher-gtk", "spike-tools"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2021"
+license = "GPL-3.0-only"
+repository = "https://github.com/steeb-k/cipher"
+
+# Key derivation is slow on purpose, and many times slower without
+# optimization, which would make the tests take minutes.
+# cipher-core too: its AES-KDF loop is compiled there.
+[profile.dev.package.cipher-core]
+opt-level = 2
+[profile.dev.package.rust-argon2]
+opt-level = 3
+[profile.dev.package.blake2b_simd]
+opt-level = 3
+[profile.dev.package.aes]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.twofish]
+opt-level = 3

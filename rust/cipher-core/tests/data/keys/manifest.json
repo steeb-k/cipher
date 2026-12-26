@@ -1,0 +1,365 @@
+[
+ {
+  "name": "arbitrary",
+  "database": "arbitrary.kdbx",
+  "key": "arbitrary.key",
+  "password": "fixture",
+  "version": [
+   4,
+   0
+  ],
+  "kdf_salt": "7a7104e3cc066a6a4c03f03711a955a717704cf09a3e1a55ff10b3d55b71bef3"
+ },
+ {
+  "name": "raw32",
+  "database": "raw32.kdbx",
+  "key": "raw32.key",
+  "password": "fixture",
+  "version": [
+   4,
+   0
+  ],
+  "kdf_salt": "02cf02d71fe7ec031610a6872a2fcff3839ae98e920422d118fe538cffcc654d"
+ },
+ {
+  "name": "raw31",
+  "database": "raw31.kdbx",
+  "key": "raw31.key",
+  "password": "fixture",
+  "version": [
+   4,
+   0
+  ],
+  "kdf_salt": "1168cebb14623bf8e1dad44f25fe76b9e03419ad94ec00cb6591ebab75f1217a"
+ },
+ {
+  "name": "raw33",
+  "database": "raw33.kdbx",
+  "key": "raw33.key",
+  "password": "fixture",
+  "version": [
+   4,
+   0
+  ],
+  "kdf_salt": "d28440cc630b5621ab730fc21afbaf0e8e26150b0ffd47a94b86c802bd41ab69"
+ },
+ {
+  "name": "hex64-lower",
+  "database": "hex64-lower.kdbx",
+  "key": "hex64-lower.key",
+  "password": "fixture",
+  "version": [
+   4,
+   0
+  ],
+  "kdf_salt": "04e315c764bcc270effcc05353ad81160817e334ad4156b22106e87a7cfb6ae6"
+ },
+ {
+  "name": "hex64-upper",
+  "database": "hex64-upper.kdbx",
+  "key": "hex64-upper.key",
+  "password": "fixture",
+  "version": [
+   4,
+   0
+  ],
+  "kdf_salt": "366401ddff674290ab836181619179c8e6677fa7a85464c806b24179f01e9798"
+ },
+ {
+  "name": "hex64-mixed",
+  "database": "hex64-mixed.kdbx",
+  "key": "hex64-mixed.key",
+  "password": "fixture",
+  "version": [
+   4,
+   0
+  ],
+  "kdf_salt": "7789e8a6bda626278127ddb489361a7c2af41dc09e2c3640e87c70784ea6015f"
+ },
+ {
+  "name": "almost-hex-63",
+  "database": "almost-hex-63.kdbx",
+  "key": "almost-hex-63.key",
+  "password": "fixture",
+  "version": [
+   4,
+   0
+  ],
+  "kdf_salt": "638fa8eef74a770cf98dc08a4dc479ba7d43a7fec0c43d13805ede3bb46a9816"
+ },
+ {
+  "name": "almost-hex-nonhex",
+  "database": "almost-hex-nonhex.kdbx",
+  "key": "almost-hex-nonhex.key",
+  "password": "fixture",
+  "version": [
+   4,
+   0
+  ],
+  "kdf_salt": "41dad397acdfb454c6af6ee59ff97d3331f4691c4a4658f36887ab8cf45978d7"
+ },
+ {
+  "name": "almost-hex-newline",
+  "database": "almost-hex-newline.kdbx",
+  "key": "almost-hex-newline.key",
+  "password": "fixture",
+  "version": [
+   4,
+   0
+  ],
+  "kdf_salt": "b7b0977a319616fa9da96a589ea85cdb803bd78b0102640da58de181459cc037"
+ },
+ {
+  "name": "xml-v1",
+  "database": "xml-v1.kdbx",
+  "key": "xml-v1.key",
+  "password": "fixture",
+  "version": [
+   4,
+   0
+  ],
+  "kdf_salt": "9d50fab9f1c22529a4878323c09c509f944f0d9dd00ddde6bf1428330fc4d362"
+ },
+ {
+  "name": "xml-v2",
+  "database": "xml-v2.kdbx",
+  "key": "xml-v2.key",
+  "password": "fixture",
+  "version": [
+   4,
+   0
+  ],
+  "kdf_salt": "d22620f686a5f5eaacfed3bc9e4a8cafe32d87e2b229604d9300a000a7ebfbbb"
+ },
+ {
+  "name": "xml-v1-long",
+  "database": "xml-v1-long.kdbx",
+  "key": "xml-v1-long.key",
+  "password": "fixture",
+  "version": [
+   4,
+   0
+  ],
+  "kdf_salt": "2e8b626c4710f1b0f18a8983830478261f5c85e7d7fde4067aa28215e6814153"
+ },
+ {
+  "name": "almost-xml-no-version",
+  "database": "almost-xml-no-version.kdbx",
+  "key": "almost-xml-no-version.key",
+  "password": "fixture",
+  "version": [
+   4,
+   0
+  ],
+  "kdf_salt": "ea4c7832cb380e28890081a53d5a2646f963b4d346607284b36e737406e9f599"
+ },
+ {
+  "name": "almost-xml-version-3",
+  "database": "almost-xml-version-3.kdbx",
+  "key": "almost-xml-version-3.key",
+  "password": "fixture",
+  "version": [
+   4,
+   0
+  ],
+  "kdf_salt": "713c726fd786b8c6e0ba1f731cc3268e774a00d9f79d831cbe638957a5f30315"
+ },
+ {
+  "name": "xml-other-root",
+  "database": "xml-other-root.kdbx",
+  "key": "xml-other-root.key",
+  "password": "fixture",
+  "version": [
+   4,
+   0
+  ],
+  "kdf_salt": "cf7f8a37731bfc7aefc9727c7be4eb73ac817eb2ff4b4c4a805a5847f6514590"
+ },
+ {
+  "name": "almost-xml-truncated",
+  "database": "almost-xml-truncated.kdbx",
+  "key": "almost-xml-truncated.key",
+  "password": "fixture",
+  "version": [
+   4,
+   0
+  ],
+  "kdf_salt": "9bc4f9d3428c8183fbf1d0626d76fbd18370d253e1eef3a2921313164b3e9f9e"
+ },
+ {
+  "name": "almost-xml-trailing",
+  "database": "almost-xml-trailing.kdbx",
+  "key": "almost-xml-trailing.key",
+  "password": "fixture",
+  "version": [
+   4,
+   0
+  ],
+  "kdf_salt": "92b833a77d06e8423fd07d8b9d85c7cc25a32014a54480b268eb03a66d1819eb"
+ },
+ {
+  "name": "almost-xml-leading-newline",
+  "database": "almost-xml-leading-newline.kdbx",
+  "key": "almost-xml-leading-newline.key",
+  "password": "fixture",
+  "version": [
+   4,
+   0
+  ],
+  "kdf_salt": "f59d77b9fe05bea1e2b64566c730f9c3c4938c28254bd264d026ce9ee4232b18"
+ },
+ {
+  "name": "almost-xml-not-keyfile",
+  "database": "almost-xml-not-keyfile.kdbx",
+  "key": "almost-xml-not-keyfile.key",
+  "password": "fixture",
+  "version": [
+   4,
+   0
+  ],
+  "kdf_salt": "9a90565fa4a63695cfafb0115c911113c92282d289841a216feec4b0ce4a3c92"
+ },
+ {
+  "name": "compose-file-pkcs11-yubikey",
+  "database": "compose-file-pkcs11-yubikey.kdbx",
+  "key": "compose-file-pkcs11-yubikey.key",
+  "password": "fixture",
+  "version": [
+   4,
+   0
+  ],
+  "kdf_salt": "741091700bf45436a90034ba6ea23182fcdcba7a402471154865a4ef918bb332"
+ },
+ {
+  "name": "compose-file-yubikey",
+  "database": "compose-file-yubikey.kdbx",
+  "key": "compose-file-yubikey.key",
+  "password": "fixture",
+  "version": [
+   4,
+   0
+  ],
+  "kdf_salt": "1889fc20bafea46ccaf2034c53ff91b778f15fee38bd9299cbd3a729c3558ff1"
+ },
+ {
+  "name": "compose-xml-yubikey",
+  "database": "compose-xml-yubikey.kdbx",
+  "key": "compose-xml-yubikey.key",
+  "password": "fixture",
+  "version": [
+   4,
+   0
+  ],
+  "kdf_salt": "bc0647947bda6c3b732af714b7774a02d7fdc3e0e8cf403f567b87f8503bba84"
+ },
+ {
+  "name": "compose-xml-pkcs11",
+  "database": "compose-xml-pkcs11.kdbx",
+  "key": "compose-xml-pkcs11.key",
+  "password": "fixture",
+  "version": [
+   4,
+   0
+  ],
+  "kdf_salt": "afff8cec7766804da65d95e719da1c3cc2823dacfffccc9d3164f4059a9aa3ff"
+ },
+ {
+  "name": "compose-hex-yubikey",
+  "database": "compose-hex-yubikey.kdbx",
+  "key": "compose-hex-yubikey.key",
+  "password": "fixture",
+  "version": [
+   4,
+   0
+  ],
+  "kdf_salt": "96f213e43b0db6295b7415bb40e9334f83c2b05731d42b001627fbd931b25c67"
+ },
+ {
+  "name": "compose-yubikey-only",
+  "database": "compose-yubikey-only.kdbx",
+  "key": "compose-yubikey-only.key",
+  "password": "fixture",
+  "version": [
+   4,
+   0
+  ],
+  "kdf_salt": "5f8c491ed811cf797906571c5973d72a67a670d0de12980a8b9703c8f9c9c11e"
+ },
+ {
+  "name": "compose-pkcs11-only",
+  "database": "compose-pkcs11-only.kdbx",
+  "key": "compose-pkcs11-only.key",
+  "password": "fixture",
+  "version": [
+   4,
+   0
+  ],
+  "kdf_salt": "18f58c12b44701b670dd3fc417342e3b1ffd789cc876a64213d2d6620c945f75"
+ },
+ {
+  "name": "password-only",
+  "database": "password-only.kdbx",
+  "key": null,
+  "password": "fixture",
+  "version": [
+   4,
+   0
+  ],
+  "kdf_salt": "d37a6940d7752f9894b8028d2be26e74903ba43554d59ee014091f30c6ed6052"
+ },
+ {
+  "name": "empty-key",
+  "database": "empty-key.kdbx",
+  "key": "empty-key.key",
+  "password": "fixture",
+  "version": [
+   4,
+   0
+  ],
+  "kdf_salt": "742058d756766de87f62d900a74918b5206ffc41c926c33ff85938140aba6a5e"
+ },
+ {
+  "name": "key-only-empty-password",
+  "database": "key-only-empty-password.kdbx",
+  "key": "key-only-empty-password.key",
+  "password": "",
+  "version": [
+   4,
+   0
+  ],
+  "kdf_salt": "7c71fc14f182ec0ccdb3087a770b7086114d5238ccb7aec41d7b63d47e03a9e7"
+ },
+ {
+  "name": "key-only-no-password",
+  "database": "key-only-no-password.kdbx",
+  "key": "key-only-no-password.key",
+  "password": null,
+  "version": [
+   4,
+   0
+  ],
+  "kdf_salt": "c7f3d271c567efd85764e91ee8f97960d66af1b6faa8076fc11088c058f2a6f0"
+ },
+ {
+  "name": "kdbx31-arbitrary",
+  "database": "kdbx31-arbitrary.kdbx",
+  "key": "kdbx31-arbitrary.key",
+  "password": "fixture",
+  "version": [
+   3,
+   1
+  ],
+  "kdf_salt": "6cd079aa7836ee1451404c6f1c56fb83452a4c6a3e919bc64c60fe4da5c3b269"
+ },
+ {
+  "name": "kdbx31-compose-xml-yubikey",
+  "database": "kdbx31-compose-xml-yubikey.kdbx",
+  "key": "kdbx31-compose-xml-yubikey.key",
+  "password": "fixture",
+  "version": [
+   3,
+   1
+  ],
+  "kdf_salt": "6cd079aa7836ee1451404c6f1c56fb83452a4c6a3e919bc64c60fe4da5c3b269"
+ }
+]

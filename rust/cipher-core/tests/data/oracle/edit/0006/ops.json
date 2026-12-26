@@ -1,0 +1,202 @@
+{
+ "password": "check",
+ "made": 1798309785,
+ "ops": [
+  {
+   "op": "attribute",
+   "id": "U16BwgFaEfKAy52rFjOa/g==",
+   "key": "pin",
+   "value": "p\u00e4ssw\u00f6rd \u27131",
+   "protected": true
+  },
+  {
+   "op": "move",
+   "id": "U16BwgFaEfKAy52rFjOa/g==",
+   "group": "n5lxnnnvTUWlPKmSRzR4uA=="
+  },
+  {
+   "op": "attribute",
+   "id": "U15azgFaEfK2XZ2rFjOa/g==",
+   "key": "key file",
+   "value": "",
+   "protected": false
+  },
+  {
+   "op": "attach",
+   "id": "U15w1gFaEfKr552rFjOa/g==",
+   "name": "file gamma delta3",
+   "data": "dHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdv"
+  },
+  {
+   "op": "new_entry",
+   "group": "U14lqQFaEfKo0J2rFjOa/g==",
+   "title": "made alpha4",
+   "user": "beta",
+   "password": "p\u00e4ssw\u00f6rd \u2713",
+   "new": "new0"
+  },
+  {
+   "op": "move",
+   "id": "U140LQFaEfKk6p2rFjOa/g==",
+   "group": "n5lxnnnvTUWlPKmSRzR4uA=="
+  },
+  {
+   "op": "name",
+   "id": "U14lqQFaEfKo0J2rFjOa/g==",
+   "value": "named 5"
+  },
+  {
+   "op": "trash",
+   "id": "U15G/wFaEfKsfZ2rFjOa/g==",
+   "new": "new1"
+  },
+  {
+   "op": "save_history",
+   "id": "U16BwgFaEfKAy52rFjOa/g=="
+  },
+  {
+   "op": "duplicate",
+   "id": "U16NKwFaEfKM2J2rFjOa/g==",
+   "title": "entry base 13 - Clone",
+   "new": "new2"
+  },
+  {
+   "op": "clear_icon",
+   "id": "U16BwgFaEfKAy52rFjOa/g=="
+  },
+  {
+   "op": "save_history",
+   "id": "U15G/wFaEfKsfZ2rFjOa/g=="
+  },
+  {
+   "op": "provisional",
+   "group": "U14lqQFaEfKo0J2rFjOa/g=="
+  },
+  {
+   "op": "meta",
+   "what": "name",
+   "value": ""
+  },
+  {
+   "op": "save_history",
+   "id": "U16NKwFaEfKM2J2rFjOa/g=="
+  },
+  {
+   "op": "custom_icon",
+   "id": "U15G/wFaEfKsfZ2rFjOa/g==",
+   "data": "iVBORw0KGgoBiVBORw0KGgoBiVBORw0KGgoB",
+   "name": "an icon"
+  },
+  {
+   "op": "field",
+   "id": "U15G/wFaEfKsfZ2rFjOa/g==",
+   "field": "url",
+   "value": ""
+  },
+  {
+   "op": "custom_icon",
+   "id": "U140LQFaEfKk6p2rFjOa/g==",
+   "data": "iVBORw0KGgoDiVBORw0KGgoDiVBORw0KGgoD",
+   "name": "an icon"
+  },
+  {
+   "op": "custom_icon",
+   "id": "U16BwgFaEfKAy52rFjOa/g==",
+   "data": "iVBORw0KGgoDiVBORw0KGgoDiVBORw0KGgoD",
+   "name": "an icon"
+  },
+  {
+   "op": "custom_icon",
+   "id": "new2",
+   "data": "iVBORw0KGgoCiVBORw0KGgoCiVBORw0KGgoC",
+   "name": "an icon"
+  },
+  {
+   "op": "expiry",
+   "id": "U16BwgFaEfKAy52rFjOa/g==",
+   "value": 1004940428
+  },
+  {
+   "op": "expiry",
+   "id": "new0",
+   "value": 1940998028
+  },
+  {
+   "op": "trash",
+   "id": "U14lqQFaEfKo0J2rFjOa/g==",
+   "new": null
+  },
+  {
+   "op": "notes",
+   "id": "new0",
+   "value": ""
+  },
+  {
+   "op": "move",
+   "id": "U16YSAFaEfKaXZ2rFjOa/g==",
+   "group": "n5lxnnnvTUWlPKmSRzR4uA=="
+  },
+  {
+   "op": "custom_icon",
+   "id": "U15azgFaEfK2XZ2rFjOa/g==",
+   "data": "iVBORw0KGgoCiVBORw0KGgoCiVBORw0KGgoC",
+   "name": "an icon"
+  },
+  {
+   "op": "icon",
+   "id": "new0",
+   "value": 5
+  },
+  {
+   "op": "meta",
+   "what": "name",
+   "value": "gamma delta9"
+  },
+  {
+   "op": "new_group",
+   "group": "n5lxnnnvTUWlPKmSRzR4uA==",
+   "name": "made  lead10",
+   "icon": 48,
+   "notes": "some notes",
+   "new": "new3"
+  },
+  {
+   "op": "expiry",
+   "id": "U15azgFaEfK2XZ2rFjOa/g==",
+   "value": 1928038028
+  },
+  {
+   "op": "delete_history",
+   "id": "U15w1gFaEfKr552rFjOa/g==",
+   "index": 0
+  },
+  {
+   "op": "trash",
+   "id": "new0",
+   "new": null
+  },
+  {
+   "op": "new_entry",
+   "group": "new1",
+   "title": "made a<b>&c'd;e11",
+   "user": "x",
+   "password": "x",
+   "new": "new4"
+  },
+  {
+   "op": "delete",
+   "id": "U14lqQFaEfKo0J2rFjOa/g==",
+   "new": null
+  },
+  {
+   "op": "save_history",
+   "id": "U15azgFaEfK2XZ2rFjOa/g=="
+  },
+  {
+   "op": "custom_icon",
+   "id": "U15azgFaEfK2XZ2rFjOa/g==",
+   "data": "iVBORw0KGgoBiVBORw0KGgoBiVBORw0KGgoB",
+   "name": "an icon"
+  }
+ ]
+}

@@ -1,0 +1,97 @@
+diff --color -ru keepass.orig/src/config.rs keepass/src/config.rs
+--- a/src/config.rs	2026-12-26 08:29:30.817233718 -0700
++++ b/src/config.rs	2026-12-26 08:29:45.396337125 -0700
+@@ -49,6 +49,10 @@
+     /// Settings for the Key Derivation Function (KDF)
+     pub kdf_config: KdfConfig,
+ 
++    /// The KDF seed to write. `None` draws a new one on every save; a safe that
++    /// was opened keeps its own, which challenge-response keys depend on.
++    pub kdf_seed: Option<Vec<u8>>,
++
+     /// Custom data of plugins/ports.
+     pub public_custom_data: Option<VariantDictionary>,
+ }
+@@ -67,6 +71,7 @@
+                 parallelism: 4,
+                 version: argon2::Version::Version13,
+             },
++            kdf_seed: None,
+             public_custom_data: None,
+         }
+     }
+diff --color -ru keepass.orig/src/format/kdb.rs keepass/src/format/kdb.rs
+--- a/src/format/kdb.rs	2026-12-26 08:29:30.817638813 -0700
++++ b/src/format/kdb.rs	2026-12-26 08:29:45.396636872 -0700
+@@ -459,6 +459,7 @@
+         compression_config: CompressionConfig::None,
+         inner_cipher_config: InnerCipherConfig::Plain,
+         kdf_config,
++        kdf_seed: None,
+         public_custom_data: Default::default(),
+     };
+ 
+diff --color -ru keepass.orig/src/format/kdbx3.rs keepass/src/format/kdbx3.rs
+--- a/src/format/kdbx3.rs	2026-12-26 08:29:30.817654593 -0700
++++ b/src/format/kdbx3.rs	2026-12-26 08:29:45.396511024 -0700
+@@ -213,6 +213,7 @@
+         compression_config: header.compression,
+         inner_cipher_config: header.inner_cipher,
+         kdf_config: header.kdf_config,
++        kdf_seed: Some(header.transform_seed.clone()),
+         public_custom_data: Default::default(),
+     };
+ 
+diff --color -ru keepass.orig/src/format/kdbx4/dump.rs keepass/src/format/kdbx4/dump.rs
+--- a/src/format/kdbx4/dump.rs	2026-12-26 08:29:30.817674215 -0700
++++ b/src/format/kdbx4/dump.rs	2026-12-26 08:29:45.396400177 -0700
+@@ -41,7 +41,10 @@
+     let mut inner_random_stream_key = vec![0; db.config.inner_cipher_config.get_key_size()];
+     getrandom::fill(&mut inner_random_stream_key)?;
+ 
+-    let (kdf, kdf_seed) = db.config.kdf_config.get_kdf_and_seed()?;
++    let (kdf, kdf_seed) = match &db.config.kdf_seed {
++        Some(seed) => (db.config.kdf_config.get_kdf_seeded(seed), seed.clone()),
++        None => db.config.kdf_config.get_kdf_and_seed()?,
++    };
+ 
+     #[cfg(feature = "challenge_response")]
+     let db_key = db_key.clone().perform_challenge(&kdf_seed)?;
+diff --color -ru keepass.orig/src/format/kdbx4/mod.rs keepass/src/format/kdbx4/mod.rs
+--- a/src/format/kdbx4/mod.rs	2026-12-26 08:29:30.817687291 -0700
++++ b/src/format/kdbx4/mod.rs	2026-12-26 08:29:45.396680412 -0700
+@@ -181,6 +181,7 @@
+                             inner_cipher_config: inner_cipher_config.clone(),
+                             kdf_config: kdf_config.clone(),
+                             public_custom_data: Default::default(),
++                            kdf_seed: None,
+                         };
+ 
+                         println!("Testing with config: {config:?}");
+diff --color -ru keepass.orig/src/format/kdbx4/parse.rs keepass/src/format/kdbx4/parse.rs
+--- a/src/format/kdbx4/parse.rs	2026-12-26 08:29:30.817699843 -0700
++++ b/src/format/kdbx4/parse.rs	2026-12-26 08:29:45.396560463 -0700
+@@ -142,6 +142,7 @@
+         inner_cipher_config: inner_header.inner_random_stream,
+         kdf_config: outer_header.kdf_config,
+         public_custom_data: outer_header.public_custom_data,
++        kdf_seed: Some(outer_header.kdf_seed.clone()),
+     };
+ 
+     Ok((config, header_attachments, inner_decryptor, xml.to_vec()))
+diff --color -ru keepass.orig/src/format/xml_db/timestamp.rs keepass/src/format/xml_db/timestamp.rs
+--- a/src/format/xml_db/timestamp.rs	2026-12-26 08:29:30.817862268 -0700
++++ b/src/format/xml_db/timestamp.rs	2026-12-26 08:29:45.396446219 -0700
+@@ -74,6 +74,12 @@
+         match chrono::NaiveDateTime::parse_from_str(&t, "%Y-%m-%dT%H:%M:%SZ") {
+             Ok(ndt) => Ok(Timestamp::new_iso8601(ndt)),
+ 
++            // pykeepass writes KDBX 3.1 dates with a fraction and an offset.
++            _ if chrono::DateTime::parse_from_rfc3339(&t).is_ok() => {
++                let time = chrono::DateTime::parse_from_rfc3339(&t).map_err(serde::de::Error::custom)?;
++                Ok(Timestamp::new_iso8601(time.naive_utc()))
++            }
++
+             // If we don't have a valid ISO 8601 string, assume we have found a Base64 encoded int.
+             _ => {
+                 let v = base64_engine::STANDARD

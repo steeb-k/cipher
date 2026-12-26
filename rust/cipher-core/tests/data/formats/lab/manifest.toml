@@ -1,0 +1,3 @@
+default_password = "lab-master-pass-1"
+[files."xc-on-kdbx31.kdbx"]
+password = "demopass"

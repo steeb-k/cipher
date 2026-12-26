@@ -1,0 +1,39 @@
+[package]
+name = "cipher-core"
+description = "Cipher's safe handling, with no user interface in it"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+thiserror = "2"
+base64 = "0.22"
+# For key files only, whose rules follow libxml2. See src/key_file.rs.
+roxmltree = "0.20"
+# The XML inside a safe. See src/xml.rs.
+quick-xml = "0.42"
+
+aes = { version = "0.9", features = ["zeroize"] }
+cbc = { version = "0.2", features = ["zeroize"] }
+chacha20 = { version = "0.10", features = ["zeroize"] }
+cipher = { version = "0.5", features = ["block-padding", "alloc"] }
+flate2 = "1"
+getrandom = "0.4"
+hmac = "0.13"
+rust-argon2 = "3.0"
+salsa20 = { version = "0.11", features = ["zeroize"] }
+sha2 = "0.11"
+twofish = { version = "0.8", features = ["zeroize"] }
+zeroize = "1.8"
+
+# Exchanging two files in one step. See src/storage.rs.
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
+[dev-dependencies]
+serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+toml = "0.9"
+# Only to cross-check what this crate writes against another reader.
+keepass = "0.18.11"

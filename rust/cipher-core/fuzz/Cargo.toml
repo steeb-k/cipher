@@ -1,0 +1,50 @@
+# Fuzzing. Needs a nightly toolchain and cargo-fuzz; see fuzz/README.md.
+[package]
+name = "cipher-core-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+cipher-core = { path = ".." }
+aes = "0.9"
+cbc = { version = "0.2", features = ["alloc"] }
+chacha20 = "0.10"
+cipher = { version = "0.5", features = ["block-padding", "alloc"] }
+flate2 = "1"
+hmac = "0.13"
+sha2 = "0.11"
+
+[[bin]]
+name = "file"
+path = "fuzz_targets/file.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "payload"
+path = "fuzz_targets/payload.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "edits"
+path = "fuzz_targets/edits.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "session"
+path = "fuzz_targets/session.rs"
+test = false
+doc = false
+bench = false

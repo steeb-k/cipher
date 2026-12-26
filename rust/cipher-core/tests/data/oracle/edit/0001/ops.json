@@ -1,0 +1,202 @@
+{
+ "password": "check",
+ "made": 1798309777,
+ "ops": [
+  {
+   "op": "provisional",
+   "group": "TlbHMQFaEfK6L52rFjOa/g=="
+  },
+  {
+   "op": "provisional",
+   "group": "n5lxnnnvTUWlPKmSRzR4uA=="
+  },
+  {
+   "op": "delete",
+   "id": "TlbtUwFaEfKbPp2rFjOa/g==",
+   "new": null
+  },
+  {
+   "op": "color",
+   "id": "TlcGWgFaEfKTJJ2rFjOa/g==",
+   "value": "RedColorButton"
+  },
+  {
+   "op": "attach",
+   "id": "TlbaRQFaEfKfG52rFjOa/g==",
+   "name": "file beta1",
+   "data": "dHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdv"
+  },
+  {
+   "op": "expiry",
+   "id": "TlcYXwFaEfKQ2J2rFjOa/g==",
+   "value": 1943676428
+  },
+  {
+   "op": "move",
+   "id": "TlcGWgFaEfKTJJ2rFjOa/g==",
+   "group": "TlbRHwFaEfKNFJ2rFjOa/g=="
+  },
+  {
+   "op": "field",
+   "id": "TlbaRQFaEfKfG52rFjOa/g==",
+   "field": "password",
+   "value": "p\u00e4ssw\u00f6rd \u2713"
+  },
+  {
+   "op": "provisional",
+   "group": "TlbHMQFaEfK6L52rFjOa/g=="
+  },
+  {
+   "op": "field",
+   "id": "TlcqnwFaEfKP4Z2rFjOa/g==",
+   "field": "username",
+   "value": ""
+  },
+  {
+   "op": "duplicate",
+   "id": "TlcqnwFaEfKP4Z2rFjOa/g==",
+   "title": "entry base 11 - Clone",
+   "new": "new0"
+  },
+  {
+   "op": "attribute",
+   "id": "new0",
+   "key": "pin",
+   "value": "p\u00e4ssw\u00f6rd \u27134",
+   "protected": true
+  },
+  {
+   "op": "move",
+   "id": "TlcqnwFaEfKP4Z2rFjOa/g==",
+   "group": "TlbHMQFaEfK6L52rFjOa/g=="
+  },
+  {
+   "op": "new_entry",
+   "group": "TlbRHwFaEfKNFJ2rFjOa/g==",
+   "title": "made gamma delta5",
+   "user": " lead",
+   "password": "a<b>&c'd;e",
+   "new": "new1"
+  },
+  {
+   "op": "color",
+   "id": "new1",
+   "value": "NoneColorButton"
+  },
+  {
+   "op": "delete_attribute",
+   "id": "new0",
+   "key": "pin"
+  },
+  {
+   "op": "expires",
+   "id": "new0",
+   "value": false
+  },
+  {
+   "op": "expiry",
+   "id": "TlcYXwFaEfKQ2J2rFjOa/g==",
+   "value": 1928038028
+  },
+  {
+   "op": "meta",
+   "what": "default_username",
+   "value": ""
+  },
+  {
+   "op": "color",
+   "id": "new0",
+   "value": "NoneColorButton"
+  },
+  {
+   "op": "field",
+   "id": "TlcGWgFaEfKTJJ2rFjOa/g==",
+   "field": "password",
+   "value": "v  lead7"
+  },
+  {
+   "op": "field",
+   "id": "TlbaRQFaEfKfG52rFjOa/g==",
+   "field": "password",
+   "value": "v alpha8"
+  },
+  {
+   "op": "otp",
+   "id": "TlbaRQFaEfKfG52rFjOa/g==",
+   "value": "MZXW6YTB"
+  },
+  {
+   "op": "attribute",
+   "id": "TlcGWgFaEfKTJJ2rFjOa/g==",
+   "key": "key file",
+   "value": "",
+   "protected": false
+  },
+  {
+   "op": "notes",
+   "id": "TlcGWgFaEfKTJJ2rFjOa/g==",
+   "value": "line one\nline two 10"
+  },
+  {
+   "op": "color",
+   "id": "TlcYXwFaEfKQ2J2rFjOa/g==",
+   "value": "RedColorButton"
+  },
+  {
+   "op": "provisional",
+   "group": "n5lxnnnvTUWlPKmSRzR4uA=="
+  },
+  {
+   "op": "trash",
+   "id": "new1",
+   "new": "new2"
+  },
+  {
+   "op": "custom_icon",
+   "id": "TlcYXwFaEfKQ2J2rFjOa/g==",
+   "data": "iVBORw0KGgoDiVBORw0KGgoDiVBORw0KGgoD",
+   "name": "an icon"
+  },
+  {
+   "op": "save_history",
+   "id": "TlcGWgFaEfKTJJ2rFjOa/g=="
+  },
+  {
+   "op": "attach",
+   "id": "TlcqnwFaEfKP4Z2rFjOa/g==",
+   "name": "file x11",
+   "data": "dHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdvdHdv"
+  },
+  {
+   "op": "otp",
+   "id": "TlcGWgFaEfKTJJ2rFjOa/g==",
+   "value": ""
+  },
+  {
+   "op": "provisional",
+   "group": "TlbRHwFaEfKNFJ2rFjOa/g=="
+  },
+  {
+   "op": "custom_icon",
+   "id": "new1",
+   "data": "iVBORw0KGgoCiVBORw0KGgoCiVBORw0KGgoC",
+   "name": "an icon"
+  },
+  {
+   "op": "clear_icon",
+   "id": "new1"
+  },
+  {
+   "op": "duplicate",
+   "id": "TlcGWgFaEfKTJJ2rFjOa/g==",
+   "title": "entry base 8 - Clone",
+   "new": "new3"
+  },
+  {
+   "op": "field",
+   "id": "TlcYXwFaEfKQ2J2rFjOa/g==",
+   "field": "username",
+   "value": ""
+  }
+ ]
+}

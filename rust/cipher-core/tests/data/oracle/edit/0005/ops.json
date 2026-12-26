@@ -1,0 +1,204 @@
+{
+ "password": "demopass",
+ "made": 1798309781,
+ "ops": [
+  {
+   "op": "name",
+   "id": "T7NGVAFaEfKvn52rFjOa/g==",
+   "value": "group base 3"
+  },
+  {
+   "op": "clear_icon",
+   "id": "T7NsUAFaEfKTXp2rFjOa/g=="
+  },
+  {
+   "op": "new_entry",
+   "group": "5FUHcb/NSjuJqUQuwAAn3A==",
+   "title": "made 2",
+   "user": "x",
+   "password": "p\u00e4ssw\u00f6rd \u2713",
+   "new": "new0"
+  },
+  {
+   "op": "notes",
+   "id": "T7M/YwFaEfKkQp2rFjOa/g==",
+   "value": ""
+  },
+  {
+   "op": "notes",
+   "id": "T7M0yQFaEfKwlZ2rFjOa/g==",
+   "value": "line one\nline two alpha4"
+  },
+  {
+   "op": "meta",
+   "what": "description",
+   "value": "x5"
+  },
+  {
+   "op": "new_entry",
+   "group": "T7M/YwFaEfKkQp2rFjOa/g==",
+   "title": "made a<b>&c'd;e6",
+   "user": "beta",
+   "password": "x",
+   "new": "new1"
+  },
+  {
+   "op": "move",
+   "id": "T7NQAwFaEfKvq52rFjOa/g==",
+   "group": "T7M/YwFaEfKkQp2rFjOa/g=="
+  },
+  {
+   "op": "attach",
+   "id": "T7N5HwFaEfKKLZ2rFjOa/g==",
+   "name": "file gamma delta7",
+   "data": "dGhyZWU="
+  },
+  {
+   "op": "delete",
+   "id": "new0",
+   "new": null
+  },
+  {
+   "op": "delete",
+   "id": "T7N5HwFaEfKKLZ2rFjOa/g==",
+   "new": null
+  },
+  {
+   "op": "field",
+   "id": "AQAAAAAAAAAAAAAAAAAAAA==",
+   "field": "password",
+   "value": ""
+  },
+  {
+   "op": "clear_icon",
+   "id": "AgAAAAAAAAAAAAAAAAAAAA=="
+  },
+  {
+   "op": "notes",
+   "id": "AgAAAAAAAAAAAAAAAAAAAA==",
+   "value": "line one\nline two p\u00e4ssw\u00f6rd \u27139"
+  },
+  {
+   "op": "new_entry",
+   "group": "T7M0yQFaEfKwlZ2rFjOa/g==",
+   "title": "made a<b>&c'd;e10",
+   "user": "gamma delta",
+   "password": "beta",
+   "new": "new2"
+  },
+  {
+   "op": "meta",
+   "what": "description",
+   "value": ""
+  },
+  {
+   "op": "icon",
+   "id": "AQAAAAAAAAAAAAAAAAAAAA==",
+   "value": 4
+  },
+  {
+   "op": "expires",
+   "id": "AgAAAAAAAAAAAAAAAAAAAA==",
+   "value": false
+  },
+  {
+   "op": "field",
+   "id": "T7OEjQFaEfKZBZ2rFjOa/g==",
+   "field": "password",
+   "value": "xbase 11"
+  },
+  {
+   "op": "otp",
+   "id": "T7OEjQFaEfKZBZ2rFjOa/g==",
+   "value": "MZXW6YTB"
+  },
+  {
+   "op": "color",
+   "id": "new1",
+   "value": "BlueColorButton"
+  },
+  {
+   "op": "custom_icon",
+   "id": "new2",
+   "data": "iVBORw0KGgoBiVBORw0KGgoBiVBORw0KGgoB",
+   "name": "an icon"
+  },
+  {
+   "op": "duplicate",
+   "id": "new1",
+   "title": "made a<b>&c'd;e6 - Clone",
+   "new": "new3"
+  },
+  {
+   "op": "notes",
+   "id": "T7M0yQFaEfKwlZ2rFjOa/g==",
+   "value": ""
+  },
+  {
+   "op": "attach",
+   "id": "T7NQAwFaEfKvq52rFjOa/g==",
+   "name": "file alpha14",
+   "data": "b25l"
+  },
+  {
+   "op": "new_entry",
+   "group": "T7M0yQFaEfKwlZ2rFjOa/g==",
+   "title": "made x15",
+   "user": "",
+   "password": " lead",
+   "new": "new4"
+  },
+  {
+   "op": "save_history",
+   "id": "AQAAAAAAAAAAAAAAAAAAAA=="
+  },
+  {
+   "op": "attach",
+   "id": "T7NsUAFaEfKTXp2rFjOa/g==",
+   "name": "file beta16",
+   "data": "b25l"
+  },
+  {
+   "op": "save_history",
+   "id": "T7NsUAFaEfKTXp2rFjOa/g=="
+  },
+  {
+   "op": "delete_history",
+   "id": "T7NQAwFaEfKvq52rFjOa/g==",
+   "index": 0
+  },
+  {
+   "op": "otp",
+   "id": "AQAAAAAAAAAAAAAAAAAAAA==",
+   "value": "MZXW6YTB"
+  },
+  {
+   "op": "expires",
+   "id": "T7NsUAFaEfKTXp2rFjOa/g==",
+   "value": true
+  },
+  {
+   "op": "save_history",
+   "id": "AQAAAAAAAAAAAAAAAAAAAA=="
+  },
+  {
+   "op": "field",
+   "id": "new4",
+   "field": "url",
+   "value": ""
+  },
+  {
+   "op": "save_history",
+   "id": "T7NQAwFaEfKvq52rFjOa/g=="
+  },
+  {
+   "op": "clear_icon",
+   "id": "new3"
+  },
+  {
+   "op": "trash",
+   "id": "AgAAAAAAAAAAAAAAAAAAAA==",
+   "new": "new5"
+  }
+ ]
+}
