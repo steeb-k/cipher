@@ -82,6 +82,18 @@ pub fn main(tests: &[Test]) -> ExitCode {
     }
 }
 
+/// A program or library the build left near this test. Where cargo puts the
+/// tests under the target directory has changed between versions, so every
+/// directory above this one is tried, and `deps` in each.
+pub fn built(name: &str) -> PathBuf {
+    let exe = std::env::current_exe().expect("no path to the test");
+    exe.ancestors()
+        .skip(1)
+        .flat_map(|directory| [directory.join(name), directory.join("deps").join(name)])
+        .find(|path| path.is_file())
+        .unwrap_or_else(|| panic!("{name} is not built; run cargo build --workspace first"))
+}
+
 pub fn in_headless_session() -> bool {
     let (Ok(scratch), Ok(runtime)) = (
         std::env::var("CIPHER_HEADLESS"),

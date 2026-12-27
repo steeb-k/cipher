@@ -90,12 +90,7 @@ fn installation() -> Installation {
 }
 
 fn proxy_path() -> PathBuf {
-    // Beside the directory of the test binaries.
-    let mut path = std::env::current_exe().unwrap();
-    path.pop();
-    path.pop();
-    path.push(native_host::PROXY_NAME);
-    path
+    built(native_host::PROXY_NAME)
 }
 
 /// Integration on, until the settings are reset.

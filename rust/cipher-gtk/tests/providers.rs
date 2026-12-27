@@ -466,11 +466,8 @@ impl Token {
                 .expect("openssl");
             assert!(made.success());
         }
-        // Built beside the tests, as a dependency of them.
-        let module = std::env::current_exe()
-            .unwrap()
-            .with_file_name("libtest_pkcs11.so");
-        assert!(module.exists(), "{} is not built", module.display());
+        // Built as a dependency of the tests.
+        let module = built("libtest_pkcs11.so");
         std::env::set_var("CIPHER_TEST_TOKEN", &directory);
         std::env::set_var(card::MODULE_VARIABLE, &module);
         Self { directory }
