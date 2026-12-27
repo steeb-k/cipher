@@ -11,6 +11,7 @@
 pub mod application;
 pub mod attachment_delete_dialog;
 pub mod attachment_warning_dialog;
+pub mod browser;
 pub mod color_widget;
 pub mod config;
 pub mod config_manager;
@@ -18,6 +19,7 @@ pub mod create_database;
 pub mod element;
 pub mod entry_page;
 pub mod entry_row;
+pub mod features;
 pub mod group_page;
 pub mod group_row;
 pub mod i18n;

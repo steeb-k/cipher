@@ -196,12 +196,17 @@ group is the same, merged in. It is removed only after a save that holds its
 contents has been verified (at once, if it adds nothing). One that does not
 open, for instance after a password change, stays, is listed in
 `Unlocked::unmerged`, and can be merged with its own credentials
-(`merge_copy`). With a hardware key, the response for a copy is to the seed in
-that copy (`kdf_seed` of its bytes).
+(`merge_copy`). One that is damaged or belongs to another safe stays too, and is
+listed in `Unlocked::unusable`. With a hardware key, the response for a copy is
+to the seed in that copy (`kdf_seed` of its bytes).
 
 If the file is missing or damaged, `unlock` fails. `recovery_copies` lists what
 there is, and `unlock_from_copy` opens one in the file's place. `save` then
-creates a file that is gone; a damaged one takes `overwrite`.
+merges with a file that has come back. One that is still gone or damaged takes
+`overwrite`, which is for the user to ask for: it may be on its way from another
+device. Until then what is changed goes into the recovery copy that was opened,
+unless another session has written to it meanwhile: a copy is only ever replaced
+by the session that knows what is in it.
 
 ## Ending and locking
 

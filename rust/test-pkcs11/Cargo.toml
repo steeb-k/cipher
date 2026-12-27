@@ -1,0 +1,16 @@
+[package]
+name = "test-pkcs11"
+description = "A PKCS#11 module with keys from files, for tests only"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+cryptoki-sys = "0.5"
+rsa = { version = "0.9", features = ["sha1"] }
+sha1 = { version = "0.10", features = ["oid"] }

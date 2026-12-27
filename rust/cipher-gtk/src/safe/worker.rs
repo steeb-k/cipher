@@ -15,8 +15,8 @@ use cipher_core::xml::Element;
 use cipher_core::{Credentials, FileStorage, Problem, ProblemKind, Report, Session, Status, Uuid};
 use futures_channel::mpsc::UnboundedSender;
 
-use super::session::Key;
 use super::snapshot::Snapshot;
+use crate::provider::key::Key;
 
 /// Runs on the main loop after the state it belongs to has been taken up.
 pub(crate) type Reply = Box<dyn FnOnce() + Send>;
@@ -27,6 +27,8 @@ pub(crate) enum Pending {
     Other,
     Edit,
     Lock,
+    /// Sent from another thread, which the main loop did not count.
+    External,
 }
 
 pub(crate) struct Job {
@@ -106,9 +108,22 @@ impl Worker {
         }
     }
 
-    /// The credentials the safe has, to open copies of it with.
-    pub fn credentials(&self) -> Option<Credentials> {
-        self.key.as_ref().map(Key::credentials)
+    /// The credentials the safe has, for the copy of it that is `contents`. A
+    /// YubiKey is asked if the copy has another KDF seed than was asked about.
+    pub fn credentials_for(&self, contents: &[u8]) -> Option<Credentials> {
+        let key = self.key.as_ref()?;
+        let seed = if key.token.is_some() {
+            cipher_core::kdf_seed(contents).ok()?
+        } else {
+            Vec::new()
+        };
+        match key.credentials(&seed) {
+            Ok(credentials) => Some(credentials),
+            Err(err) => {
+                log::warn!("Could not ask the YubiKey: {err}");
+                None
+            }
+        }
     }
 
     pub fn discarded(&self) -> bool {
@@ -211,7 +226,7 @@ impl Worker {
         match pending {
             Pending::Edit => self.edits += 1,
             Pending::Lock => self.locks += 1,
-            Pending::Other => {}
+            Pending::Other | Pending::External => {}
         }
         reply.unwrap_or_else(|_| {
             self.failed();
@@ -278,15 +293,17 @@ pub(crate) fn spawn(mut worker: Worker, out: UnboundedSender<Message>) -> mpsc::
         .name("safe".into())
         .spawn(move || {
             while let Ok(first) = jobs.recv() {
+                let counted = |job: &Job| u32::from(job.pending != Pending::External);
+                let mut count = counted(&first);
                 let mut replies = vec![worker.run(first)];
                 // Bounded, so that a steady stream of jobs still reports.
                 while replies.len() < 64 {
                     let Ok(job) = jobs.try_recv() else {
                         break;
                     };
+                    count += counted(&job);
                     replies.push(worker.run(job));
                 }
-                let count = u32::try_from(replies.len()).unwrap_or(u32::MAX);
                 // Nobody listens once the application is ending; the jobs that
                 // are still queued are run all the same.
                 let _ = out.unbounded_send(Message::State(Box::new(worker.report(count))));

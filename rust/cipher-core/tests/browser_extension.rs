@@ -20,7 +20,16 @@ use features_support::{entry, new_safe, root};
 fn the_extension_works_with_the_handler() {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let extension = std::env::var_os("CIPHER_BRIDGE_DIR").map_or_else(
-        || manifest.join("../../../cipher-browser/keepassxc-browser"),
+        || {
+            // The directory was renamed; either name is taken.
+            let checkout = manifest.join("../../../cipher-browser");
+            let renamed = checkout.join("cipher-bridge");
+            if renamed.is_dir() {
+                renamed
+            } else {
+                checkout.join("keepassxc-browser")
+            }
+        },
         PathBuf::from,
     );
     let mut safe = new_safe();

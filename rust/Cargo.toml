@@ -1,7 +1,7 @@
 # The Rust rewrite of Cipher. See README.md in this directory.
 [workspace]
 resolver = "2"
-members = ["cipher-core", "cipher-gtk", "spike-tools"]
+members = ["cipher-core", "cipher-gtk", "cipher-proxy", "spike-tools", "test-pkcs11"]
 
 [workspace.package]
 version = "0.0.0"

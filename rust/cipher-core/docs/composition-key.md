@@ -38,7 +38,7 @@ of the KDF parameters in KDBX 4, the transform seed in KDBX 3.1.
 a slot configured for fixed-length challenges answers differently.
 
 A provider that is selected but not found (YubiKey unplugged, no certificate) is
-left out without an error.
+left out without an error in Python. The Rust application reports it instead.
 
 ## From composition key to database key
 

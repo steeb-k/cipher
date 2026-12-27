@@ -302,6 +302,38 @@ impl Integration {
     }
 }
 
+/// What [`Connection::start`] came to.
+pub enum Handled {
+    /// The reply, or `None` to close the connection.
+    Reply(Option<Vec<u8>>),
+    /// The user has to be asked, with [`PendingPairing::request`], and the
+    /// answer given to [`Connection::finish`].
+    AskPairing(PendingPairing),
+}
+
+/// A pairing that the user has not answered yet. While it lives no other is
+/// asked about.
+pub struct PendingPairing {
+    request: PairingRequest,
+    question: Question,
+    /// The safe that was asked about.
+    hash: String,
+    client_id: String,
+    nonce: [u8; NONCE_LENGTH],
+    trigger_unlock: bool,
+}
+
+impl PendingPairing {
+    pub fn request(&self) -> &PairingRequest {
+        &self.request
+    }
+}
+
+enum Dispatched {
+    Reply(Vec<u8>),
+    Ask(PendingPairing),
+}
+
 /// A client that has exchanged keys.
 struct Client {
     sealed: NaclBox,
@@ -629,88 +661,82 @@ impl Connection {
     /// Answer one message. `None` if integration is off, and the connection is
     /// to be closed without a reply.
     pub async fn handle(&mut self, host: &mut impl BrowserHost, message: &[u8]) -> Option<Vec<u8>> {
+        match self.start(host, message) {
+            Handled::Reply(reply) => reply,
+            Handled::AskPairing(pairing) => {
+                let name = host.approve_pairing(pairing.request()).await;
+                self.finish(host, pairing, name)
+            }
+        }
+    }
+
+    /// The first half of [`handle`](Self::handle), which never waits for the
+    /// user. A pairing is handed back to be asked about, so that the connection
+    /// goes on answering other messages meanwhile; give the answer to
+    /// [`finish`](Self::finish). Dropping it instead withdraws the question.
+    pub fn start(&mut self, host: &mut impl BrowserHost, message: &[u8]) -> Handled {
+        if !self.integration.is_on() {
+            return Handled::Reply(None);
+        }
+        let Ok(Value::Object(request)) = serde_json::from_slice(message) else {
+            let reply = error_reply("", &ErrorCode::IncorrectAction.into());
+            return Handled::Reply(Some(reply));
+        };
+        let action = text(&request, "action").unwrap_or_default().to_owned();
+        let reply = match self.dispatch(host, &action, &request) {
+            Ok(Dispatched::Reply(reply)) => reply,
+            Ok(Dispatched::Ask(pairing)) => return Handled::AskPairing(pairing),
+            Err(failure) => self.failed(host, &action, flag(&request, "triggerUnlock"), &failure),
+        };
+        Handled::Reply(Some(reply))
+    }
+
+    /// The second half: what the user said to a pairing, the name or `None`.
+    /// `None` if integration was switched off meanwhile.
+    pub fn finish(
+        &mut self,
+        host: &mut impl BrowserHost,
+        pairing: PendingPairing,
+        name: Option<String>,
+    ) -> Option<Vec<u8>> {
         if !self.integration.is_on() {
             return None;
         }
-        let Ok(Value::Object(request)) = serde_json::from_slice(message) else {
-            return Some(error_reply("", &ErrorCode::IncorrectAction.into()));
-        };
-        let action = text(&request, "action").unwrap_or_default().to_owned();
-        let reply = match self.dispatch(host, &action, &request).await {
-            Ok(reply) => reply,
-            Err(failure) => {
-                // Asked by the user, against a locked safe.
-                if failure.code == ErrorCode::DatabaseNotOpened
-                    && action != "lock-database"
-                    && flag(&request, "triggerUnlock")
-                    && self.integration.is_on()
-                    && self.integration.may_ask_to_unlock()
-                {
-                    host.request_unlock();
-                }
-                error_reply(&action, &failure)
-            }
-        };
-        // It may have been switched off while the user was being asked.
+        let trigger = pairing.trigger_unlock;
+        let reply = self
+            .paired(host, pairing, name)
+            .unwrap_or_else(|failure| self.failed(host, "associate", trigger, &failure));
+        // It may have been switched off while saving.
         self.integration.is_on().then_some(reply)
     }
 
-    async fn dispatch(
-        &mut self,
+    fn failed(
+        &self,
         host: &mut impl BrowserHost,
         action: &str,
-        request: &Map<String, Value>,
+        trigger_unlock: bool,
+        failure: &Failure,
+    ) -> Vec<u8> {
+        // Asked by the user, against a locked safe.
+        if failure.code == ErrorCode::DatabaseNotOpened
+            && action != "lock-database"
+            && trigger_unlock
+            && self.integration.is_on()
+            && self.integration.may_ask_to_unlock()
+        {
+            host.request_unlock();
+        }
+        error_reply(action, failure)
+    }
+
+    fn seal(
+        &self,
+        action: &str,
+        client_id: &str,
+        nonce: &[u8; NONCE_LENGTH],
+        mut result: Value,
     ) -> Result<Vec<u8>, Failure> {
-        if action.is_empty() {
-            return Err(ErrorCode::IncorrectAction.into());
-        }
-        if action == "change-public-keys" {
-            return self.exchange_keys(host, request);
-        }
-        let client_id = text(request, "clientID").ok_or(ErrorCode::IncorrectAction)?;
-        let (Some(sealed), Some(nonce)) = (text(request, "message"), text(request, "nonce")) else {
-            return Err(ErrorCode::EmptyMessageReceived.into());
-        };
-        let client = self
-            .clients
-            .get(client_id)
-            .ok_or(ErrorCode::ClientPublicKeyNotReceived)?;
-        let nonce: [u8; NONCE_LENGTH] = bytes(nonce).ok_or(ErrorCode::CannotDecryptMessage)?;
-        let payload = BASE64
-            .decode(sealed)
-            .ok()
-            .and_then(|sealed| client.sealed.open(&nonce, &sealed))
-            .and_then(|plain| serde_json::from_slice::<Map<String, Value>>(&plain).ok())
-            .ok_or(ErrorCode::CannotDecryptMessage)?;
-
-        let mut result = match action {
-            "get-databasehash" => {
-                let hash = read(host, hash_of)?;
-                json!({
-                    "action": "hash",
-                    "hash": hash,
-                    "cipherVersion": self.integration.config.app_version,
-                })
-            }
-            "associate" => self.associate(host, client_id, &payload).await?,
-            "test-associate" => self.test_associate(host, client_id, &payload)?,
-            "get-logins" => Self::get_logins(host, &payload)?,
-            "set-login" => self.set_login(host, client_id, &payload)?,
-            "get-totp" => self.get_totp(host, client_id, &payload)?,
-            "get-database-groups" => self.get_groups(host, client_id)?,
-            "create-new-group" => self.create_group(host, client_id, &payload)?,
-            "generate-password" => self.generate(host, client_id)?,
-            // Not tied to a pairing: the extension sends no proof here, and
-            // locking only takes access away.
-            "lock-database" => {
-                host.lock();
-                // The protocol's answer to a lock: by now it is not open.
-                return Err(ErrorCode::DatabaseNotOpened.into());
-            }
-            _ => return Err(ErrorCode::IncorrectAction.into()),
-        };
-
-        let reply_nonce = increment_nonce(&nonce);
+        let reply_nonce = increment_nonce(nonce);
         let reply_text = BASE64.encode(reply_nonce);
         if let Value::Object(result) = &mut result {
             result.insert("success".into(), "true".into());
@@ -729,6 +755,71 @@ impl Connection {
         })
         .to_string()
         .into_bytes())
+    }
+
+    fn dispatch(
+        &mut self,
+        host: &mut impl BrowserHost,
+        action: &str,
+        request: &Map<String, Value>,
+    ) -> Result<Dispatched, Failure> {
+        if action.is_empty() {
+            return Err(ErrorCode::IncorrectAction.into());
+        }
+        if action == "change-public-keys" {
+            return self.exchange_keys(host, request).map(Dispatched::Reply);
+        }
+        let client_id = text(request, "clientID").ok_or(ErrorCode::IncorrectAction)?;
+        let (Some(sealed), Some(nonce)) = (text(request, "message"), text(request, "nonce")) else {
+            return Err(ErrorCode::EmptyMessageReceived.into());
+        };
+        let client = self
+            .clients
+            .get(client_id)
+            .ok_or(ErrorCode::ClientPublicKeyNotReceived)?;
+        let nonce: [u8; NONCE_LENGTH] = bytes(nonce).ok_or(ErrorCode::CannotDecryptMessage)?;
+        let payload = BASE64
+            .decode(sealed)
+            .ok()
+            .and_then(|sealed| client.sealed.open(&nonce, &sealed))
+            .and_then(|plain| serde_json::from_slice::<Map<String, Value>>(&plain).ok())
+            .ok_or(ErrorCode::CannotDecryptMessage)?;
+
+        let result = match action {
+            "get-databasehash" => {
+                let hash = read(host, hash_of)?;
+                json!({
+                    "action": "hash",
+                    "hash": hash,
+                    "cipherVersion": self.integration.config.app_version,
+                })
+            }
+            "associate" => {
+                let mut pairing = self.ask_pairing(host, &payload)?;
+                pairing.client_id = client_id.to_owned();
+                pairing.nonce = nonce;
+                pairing.trigger_unlock = flag(request, "triggerUnlock");
+                return Ok(Dispatched::Ask(pairing));
+            }
+            "test-associate" => self.test_associate(host, client_id, &payload)?,
+            "get-logins" => Self::get_logins(host, &payload)?,
+            "set-login" => self.set_login(host, client_id, &payload)?,
+            "get-totp" => self.get_totp(host, client_id, &payload)?,
+            "get-database-groups" => self.get_groups(host, client_id)?,
+            "create-new-group" => self.create_group(host, client_id, &payload)?,
+            "generate-password" => self.generate(host, client_id)?,
+            // Not tied to a pairing: the extension sends no proof here, and
+            // locking only takes access away.
+            "lock-database" => {
+                host.lock();
+                // The protocol's answer to a lock: by now it is not open.
+                return Err(ErrorCode::DatabaseNotOpened.into());
+            }
+            _ => return Err(ErrorCode::IncorrectAction.into()),
+        };
+
+        self.seal(action, client_id, &nonce, result)
+            .map(Dispatched::Reply)
     }
 
     /// The only exchange that is not encrypted.
@@ -804,12 +895,11 @@ impl Connection {
             .ok_or_else(|| ErrorCode::AssociationFailed.into())
     }
 
-    async fn associate(
+    fn ask_pairing(
         &mut self,
         host: &mut impl BrowserHost,
-        client_id: &str,
         payload: &Map<String, Value>,
-    ) -> Result<Value, Failure> {
+    ) -> Result<PendingPairing, Failure> {
         let key = text(payload, "idKey")
             .filter(|key| bytes::<KEY_LENGTH>(key).is_some())
             .ok_or(ErrorCode::AssociationFailed)?
@@ -820,24 +910,46 @@ impl Connection {
                 safe.free_pairing_name(DEFAULT_PAIRING_NAME, &key),
             ))
         })?;
-        let request = PairingRequest {
-            suggested_name,
-            key: key.clone(),
-        };
         let question = self
             .integration
             .ask()
             .ok_or(ErrorCode::ActionCancelledOrDenied)?;
-        let requested = host
-            .approve_pairing(&request)
-            .await
+        Ok(PendingPairing {
+            request: PairingRequest {
+                suggested_name,
+                key,
+            },
+            question,
+            hash,
+            client_id: String::new(),
+            nonce: [0; NONCE_LENGTH],
+            trigger_unlock: false,
+        })
+    }
+
+    fn paired(
+        &mut self,
+        host: &mut impl BrowserHost,
+        pairing: PendingPairing,
+        name: Option<String>,
+    ) -> Result<Vec<u8>, Failure> {
+        let PendingPairing {
+            request,
+            question,
+            hash,
+            client_id,
+            nonce,
+            trigger_unlock: _,
+        } = pairing;
+        drop(question);
+        let key = request.key;
+        let requested = name
             .map(|name| {
                 let name: String = name.chars().filter(|&c| is_storable(c)).collect();
                 name.trim().to_owned()
             })
             .filter(|name| !name.is_empty())
             .ok_or(ErrorCode::ActionCancelledOrDenied)?;
-        drop(question);
         let stored = change(&self.integration, host, |safe| {
             // Another safe may have been opened while the user was asked.
             if hash_of(safe)? != hash {
@@ -845,13 +957,18 @@ impl Connection {
             }
             Ok(safe.add_browser_pairing(&requested, &key))
         })?;
-        self.prove(client_id, &stored, &key);
+        self.prove(&client_id, &stored, &key);
         let outcome = PairingOutcome {
             requested,
             stored: stored.clone(),
         };
         host.paired(&outcome);
-        Ok(json!({"hash": hash, "id": stored}))
+        self.seal(
+            "associate",
+            &client_id,
+            &nonce,
+            json!({"hash": hash, "id": stored}),
+        )
     }
 
     fn test_associate(

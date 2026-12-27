@@ -13,11 +13,14 @@ use std::path::PathBuf;
 
 use gtk::glib;
 
+pub use crate::provider::key::Key;
 pub use session::{
-    cache_dir, data_dir, legacy_recovery_path, BoxedProblem, Key, KeyChange, SafeDetails,
-    SafeSession, SyncOutcome, UnlockInfo,
+    cache_dir, data_dir, legacy_recovery_path, BoxedProblem, CopyInfo, CredentialsError, KeyChange,
+    KeyChanges, NewSafeError, SafeDetails, SafeHandle, SafeSession, SyncOutcome, UnlockError,
+    UnlockInfo,
 };
 pub use snapshot::{Attribute, Changes, EntryDetail, Item, Snapshot, Version};
+pub(crate) use worker::Worker;
 
 /// What the window and the application ask of an unlocked safe: the parts of
 /// `UnlockedDatabase` and `DatabaseManager` that the shell calls. The window
@@ -50,8 +53,9 @@ pub trait UnlockedSafe {
     fn activate(&self, name: &str, param: Option<&glib::Variant>);
     /// `UnlockedDatabase.go_back`.
     fn go_back(&self);
-    /// `UnlockedDatabase.synchronize(save=True, on_done=...)`.
-    fn save(&self, on_done: Box<dyn FnOnce(bool)>);
+    /// `UnlockedDatabase.synchronize(save=True, on_done=...)`. `asked` is for
+    /// a save that the user chose, which also puts back a file that is gone.
+    fn save(&self, asked: bool, on_done: Box<dyn FnOnce(bool)>);
     /// `UnlockedDatabase.problem is not None`.
     fn has_problem(&self) -> bool;
     /// `UnlockedDatabase.present_unsaved_dialog`.

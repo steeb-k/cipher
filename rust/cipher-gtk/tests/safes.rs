@@ -40,6 +40,7 @@ const TESTS: &[Test] = &[
     ("key_file", key_file),
     ("counter_based_and_broken_otp", odd_one_time_passwords),
     ("dialogs", dialogs),
+    ("what_is_not_ported_is_gray", not_ported),
     ("merge_and_copy", merge_and_copy),
     ("the_session_without_widgets", session_without_widgets),
     ("quit_asks_when_not_saving_by_itself", quit_asks),
@@ -984,6 +985,21 @@ fn merge_and_copy(app: &adw::Application) {
     });
 }
 
+fn not_ported(app: &adw::Application) {
+    let path = safe_in("gray", one_entry);
+    let (window, database) = open(app, &path);
+    let page = open_page(&database, item(&database, "Mail").id);
+    let download = button_tip(&page, "Downloading icons is not available yet");
+    assert!(!download.is_sensitive());
+    let dialog = settings_of(&window);
+    spin(300);
+    let breaches = all::<gtk::Button>(&dialog)
+        .into_iter()
+        .find(|button| button.widget_name() == "hibp-refresh")
+        .expect("no button");
+    assert!(!breaches.is_sensitive());
+}
+
 // The wrapper around the session, by itself.
 
 fn session_without_widgets(_app: &adw::Application) {
@@ -997,7 +1013,7 @@ fn session_without_widgets(_app: &adw::Application) {
             panic!("it must not open");
         };
         assert!(session.is_locked());
-        format!("{error:?}")
+        format!("{error:?}").replacen("Open(", "", 1)
     };
     assert!(unlock_error(&path, "wrong").starts_with("WrongCredentials"));
     assert!(unlock_error(&scratch("missing.kdbx"), PASSWORD).starts_with("NotFound"));

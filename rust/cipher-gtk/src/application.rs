@@ -10,6 +10,7 @@ use adw::prelude::*;
 use gettextrs::gettext;
 use gtk::{gio, glib};
 
+use crate::browser::service;
 use crate::config;
 use crate::config_manager;
 use crate::password_generator_dialog::PasswordGeneratorDialog;
@@ -86,6 +87,15 @@ fn startup(app: &adw::Application) {
     }
 
     connect_settings();
+
+    app.connect_window_removed(|_, _| service::refresh());
+    // Browsers are served from the window used last.
+    app.connect_active_window_notify(|_| service::refresh());
+    // Only when on: an installed Cipher that is switched off leaves the
+    // browsers alone.
+    if config_manager::get_browser_integration() {
+        service::apply_setting();
+    }
 }
 
 /// `GLib.unix_signal_add(GLib.PRIORITY_HIGH, signum, ...)`, which glib-rs does
@@ -128,12 +138,8 @@ fn on_unix_signal(signum: i32, handler: fn()) {
 fn connect_settings() {
     let settings = config_manager::settings();
 
-    // TODO `Application._on_browser_integration_changed`,
-    // `_start_browser_server`, `native_host.register_installed` and
-    // `unregister_installed`: neither the native messaging host nor the browser
-    // socket server exists yet.
     settings.connect_changed(Some(config_manager::BROWSER_INTEGRATION), |_, _| {
-        log::debug!("TODO: browser integration");
+        service::apply_setting();
     });
 
     // TODO `Application._update_tray_icon` and `tray.TrayIcon`.
@@ -141,10 +147,18 @@ fn connect_settings() {
         log::debug!("TODO: tray icon");
     });
 
-    // TODO `Application._on_icon_color_changed`: tells the connected browser.
-    settings.connect_changed(Some(config_manager::ICON_COLOR), |_, _| {
-        log::debug!("TODO: broadcast the icon color");
-    });
+    // What connected browsers are told of, or are served with.
+    for key in [
+        config_manager::ICON_COLOR,
+        config_manager::GENERATOR_LENGTH,
+        config_manager::GENERATOR_USE_UPPERCASE,
+        config_manager::GENERATOR_USE_LOWERCASE,
+        config_manager::GENERATOR_USE_NUMBERS,
+        config_manager::GENERATOR_USE_SYMBOLS,
+    ] {
+        settings.connect_changed(Some(key), |_, _| service::settings_changed());
+        settings.value(key);
+    }
 
     // TODO `sleep_lock.SleepLock` (lock safes before suspend) and
     // `Application._on_lock_on_suspend_changed`. Locking on session lock is
@@ -160,7 +174,6 @@ fn connect_settings() {
     // GSettings reports changes only for keys that have been read.
     config_manager::get_browser_integration();
     config_manager::get_run_in_background();
-    config_manager::get_icon_color();
     config_manager::get_lock_on_suspend();
     config_manager::get_autostart();
 }
@@ -252,10 +265,12 @@ fn save_then_quit(app: &adw::Application) {
 }
 
 fn shutdown(app: &adw::Application) {
+    // First, so that no browser changes a safe after it was saved. What one is
+    // changing already comes before that in the queue of the safe's thread.
+    service::stop();
     // Whatever is still unsaved by now has no other chance.
     save_before_exit(app);
-    // TODO `Application.do_shutdown`: stop the tray icon, `SleepLock.stop` and
-    // close the browser server.
+    // TODO `Application.do_shutdown`: stop the tray icon and `SleepLock.stop`.
 }
 
 /// `do_activate`.
@@ -270,7 +285,10 @@ fn activate(app: &adw::Application) {
 
     // Only the first activation reaches this point. Without running in the
     // background there would be nothing to bring the window back with.
-    if config_manager::get_start_minimized() && config_manager::get_run_in_background() {
+    if crate::features::background()
+        && config_manager::get_start_minimized()
+        && config_manager::get_run_in_background()
+    {
         log::debug!("Starting minimized to the tray");
         return;
     }

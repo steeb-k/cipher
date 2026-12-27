@@ -1299,7 +1299,10 @@ impl UnlockedSafe for UnlockedDatabase {
         UnlockedDatabase::go_back(self);
     }
 
-    fn save(&self, on_done: Box<dyn FnOnce(bool)>) {
+    fn save(&self, asked: bool, on_done: Box<dyn FnOnce(bool)>) {
+        if asked {
+            self.put_back_with_next_save();
+        }
         self.synchronize(false, Some(true), Some(on_done));
     }
 

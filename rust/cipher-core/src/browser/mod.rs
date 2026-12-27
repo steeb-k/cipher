@@ -16,7 +16,7 @@ pub use crypto::{increment_nonce, NaclBox, SecretKey, KEY_LENGTH, NONCE_LENGTH};
 pub use framing::{native_frame, FramingError, NativeFramer, SocketFramer, MAX_MESSAGE};
 pub use matching::url_matches;
 pub use protocol::{
-    BrowserHost, Config, Connection, ErrorCode, Integration, PairingOutcome, PairingRequest,
-    SaveError, Signal, FEATURES, PROTOCOL_VERSION,
+    BrowserHost, Config, Connection, ErrorCode, Handled, Integration, PairingOutcome,
+    PairingRequest, PendingPairing, SaveError, Signal, FEATURES, PROTOCOL_VERSION,
 };
 pub use store::{Pairing, PAIRING_PREFIX};

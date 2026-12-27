@@ -47,7 +47,7 @@ mod imp {
         fn _on_save(_emitter: &super::SaveDialog, _response: &str, page: &super::SaveDialog) {
             crate::record_call(page, "_on_save");
             if let Some(window) = page.imp().window.upgrade() {
-                window.save_and_close(page.imp().quitting.get());
+                window.save_and_close(page.imp().quitting.get(), true);
             }
         }
     }

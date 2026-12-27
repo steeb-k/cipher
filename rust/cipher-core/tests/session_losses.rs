@@ -7,8 +7,8 @@ mod support;
 use std::path::Path;
 
 use cipher_core::{
-    ChangeError, CopyKind, CreateError, Credentials, Error, ExitOutcome, FileStorage, KeySource,
-    OpenError, OuterCipher, ProblemKind, Safe, Session, Status, Storage,
+    ChangeError, CopyKind, CreateError, Credentials, Error, ExitOutcome, FileStorage, KdfSeed,
+    KeySource, OpenError, OuterCipher, ProblemKind, Safe, Session, Status, Storage,
 };
 use session_support::*;
 use support::*;
@@ -352,15 +352,38 @@ fn a_recovery_copy_unlocks_a_safe_whose_file_is_gone_or_damaged() {
         let unlocked = s.unlock_from_copy(&names[0], credentials()).unwrap();
         assert_eq!(unlocked.recovered, names);
         assert!(s.is_dirty());
-        if damaged {
-            assert!(matches!(s.save().status, Status::Failed(_)));
-            assert_eq!(s.overwrite().status, Status::Written);
-        } else {
-            save_ok(&mut s);
-        }
-        assert_eq!(titles(&on_disk(&path)), ["a"]);
+        // The file may be on its way, so it is written only when asked for,
+        // and until then everything goes into the one copy.
+        assert!(matches!(s.save().status, Status::Failed(_)));
+        assert_eq!(recoveries(&s), names);
+        add(&mut s, "b");
+        assert!(matches!(s.lock(), Some(ExitOutcome::SetAside(_))));
+        assert_eq!(path.exists(), damaged);
+        assert_eq!(recoveries(&s).len(), 1);
+        let name = s.recovery_copies().unwrap().remove(0);
+        s.unlock_from_copy(&name, credentials()).unwrap();
+        assert_eq!(s.overwrite().status, Status::Written);
+        assert_eq!(titles(&on_disk(&path)), ["a", "b"]);
         assert!(recoveries(&s).is_empty());
     }
+}
+
+/// The sync client brings the file while a copy of it is open.
+#[test]
+fn a_file_that_comes_late_is_merged_with_the_copy() {
+    let (_dir, path, mut s) = setup("late");
+    std::fs::remove_file(&path).unwrap();
+    assert!(matches!(s.lock(), Some(ExitOutcome::SetAside(_))));
+    let name = s.recovery_copies().unwrap().remove(0);
+    s.unlock_from_copy(&name, credentials()).unwrap();
+    assert!(matches!(s.save().status, Status::Failed(_)));
+    let mut late = Safe::open(&s.export().unwrap().unwrap(), credentials()).unwrap();
+    add_to(&mut late, "late");
+    std::fs::write(&path, late.serialize(KdfSeed::Keep).unwrap()).unwrap();
+    add(&mut s, "mine");
+    save_ok(&mut s);
+    assert_eq!(titles(&on_disk(&path)), ["a", "late", "mine"]);
+    assert!(recoveries(&s).is_empty());
 }
 
 #[test]
@@ -736,4 +759,34 @@ fn a_provisional_entry_can_be_put_back() {
         assert_eq!(safe.entry(id).unwrap().element(), &element);
     });
     assert!(!s.is_dirty());
+}
+
+/// Both hold one recovery copy, the one that wrote it and the one that opened
+/// it, and each has changes of its own by the time it is written again.
+#[test]
+fn a_recovery_copy_that_two_sessions_hold_keeps_the_changes_of_both() {
+    for other_first in [false, true] {
+        let (_dir, path, mut writer) = setup("shared");
+        std::fs::write(&path, b"half").unwrap();
+        add(&mut writer, "first");
+        assert!(matches!(writer.save().status, Status::Failed(_)));
+        let name = writer.recovery_copies().unwrap().remove(0);
+        let mut other = Session::new(Faulty::new(&path));
+        other.unlock_from_copy(&name, credentials()).unwrap();
+        add(&mut writer, "writer");
+        add(&mut other, "other");
+        for turn in [other_first, !other_first] {
+            let session = if turn { &mut other } else { &mut writer };
+            assert!(matches!(session.save().status, Status::Failed(_)));
+        }
+        drop((writer, other));
+        let mut later = Session::new(FileStorage::new(&path));
+        let name = later.recovery_copies().unwrap().remove(0);
+        later.unlock_from_copy(&name, credentials()).unwrap();
+        assert_eq!(
+            titles(later.safe().unwrap()),
+            ["a", "first", "other", "writer"],
+            "{other_first}"
+        );
+    }
 }

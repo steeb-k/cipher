@@ -288,6 +288,7 @@ impl Window {
     /// browser integration's `notify::unlocked-db` belongs.
     pub fn set_unlocked_safe(&self, safe: Option<Rc<dyn UnlockedSafe>>) {
         self.imp().safe.replace(safe);
+        crate::browser::service::refresh();
     }
 
     /// What was shown with `send_notification`, the latest last.
@@ -566,7 +567,7 @@ impl Window {
     /// `do_close_request`; true keeps the window.
     fn handle_close_request(&self) -> bool {
         let quitting = self.imp().quitting.get();
-        if !quitting && config_manager::get_run_in_background() {
+        if !quitting && crate::features::background() && config_manager::get_run_in_background() {
             // Hide rather than close, so a browser extension keeps being
             // served. Nothing needs saving: the process stays.
             self.save_window_size();
@@ -604,7 +605,7 @@ impl Window {
             // save with until it is unlocked.
             safe.present_unsaved_dialog(true);
         } else if config_manager::get_save_automatically() {
-            self.save_and_close(quitting);
+            self.save_and_close(quitting, false);
         } else if self.visible_dialog().is_none() {
             SaveDialog::new(self, quitting).present(Some(self));
         }
@@ -612,11 +613,11 @@ impl Window {
     }
 
     /// Saves what is unsaved, then closes; says why if it cannot be saved.
-    pub fn save_and_close(&self, quitting: bool) {
-        self.save_and_close_attempt(quitting, 3);
+    pub fn save_and_close(&self, quitting: bool, asked: bool) {
+        self.save_and_close_attempt(quitting, asked, 3);
     }
 
-    fn save_and_close_attempt(&self, quitting: bool, attempts: u32) {
+    fn save_and_close_attempt(&self, quitting: bool, asked: bool, attempts: u32) {
         let Some(safe) = self.unlocked_safe() else {
             self.imp().quitting.set(quitting);
             self.close();
@@ -624,24 +625,27 @@ impl Window {
         };
         let window = self.clone();
         let saved_safe = safe.clone();
-        safe.save(Box::new(move |saved| {
-            if saved {
-                // GTK ignores close() from within close-request, so this must
-                // not depend on the save finishing later.
-                glib::idle_add_local_once(move || {
-                    window.imp().quitting.set(quitting);
-                    window.close();
-                });
-            } else if !saved_safe.has_problem() && attempts > 1 {
-                // Something was changed while the save was being written.
-                window.save_and_close_attempt(quitting, attempts - 1);
-            } else {
-                if !window.is_visible() {
-                    window.present();
+        safe.save(
+            asked,
+            Box::new(move |saved| {
+                if saved {
+                    // GTK ignores close() from within close-request, so this must
+                    // not depend on the save finishing later.
+                    glib::idle_add_local_once(move || {
+                        window.imp().quitting.set(quitting);
+                        window.close();
+                    });
+                } else if !saved_safe.has_problem() && attempts > 1 {
+                    // Something was changed while the save was being written.
+                    window.save_and_close_attempt(quitting, asked, attempts - 1);
+                } else {
+                    if !window.is_visible() {
+                        window.present();
+                    }
+                    saved_safe.present_unsaved_dialog(true);
                 }
-                saved_safe.present_unsaved_dialog(true);
-            }
-        }));
+            }),
+        );
     }
 
     fn add_simple_action(
@@ -676,7 +680,9 @@ impl Window {
 
         self.add_simple_action("settings", None, |window, _, _| {
             if window.visible_dialog().is_none() {
-                SettingsDialog::default().present(Some(window));
+                let dialog = SettingsDialog::default();
+                dialog.show_paired_browsers(window.unlocked_safe().and_then(|safe| safe.session()));
+                dialog.present(Some(window));
             }
         });
 
@@ -741,7 +747,7 @@ impl Window {
         if !config_manager::get_minimize_after_unlock() {
             return;
         }
-        if !config_manager::get_run_in_background() {
+        if !crate::features::background() || !config_manager::get_run_in_background() {
             log::debug!("Not minimizing after unlock: not running in the background");
             return;
         }

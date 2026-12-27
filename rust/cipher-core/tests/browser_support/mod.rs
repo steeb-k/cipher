@@ -197,27 +197,33 @@ impl Client {
     }
 
     pub fn exchange_keys(&mut self, host: &mut Host) -> Value {
+        let (message, nonce) = self.handshake();
+        let reply = self.raw(host, &message).unwrap();
+        self.accept_keys(&reply, &nonce);
+        reply
+    }
+
+    /// `change-public-keys`, for a caller that carries the messages itself.
+    pub fn handshake(&self) -> (Value, [u8; 24]) {
         let nonce = random::<24>();
-        let reply = self
-            .raw(
-                host,
-                &json!({
-                    "action": "change-public-keys",
-                    "publicKey": BASE64.encode(self.secret.public_key()),
-                    "nonce": BASE64.encode(nonce),
-                    "clientID": self.client_id,
-                }),
-            )
-            .unwrap();
+        let message = json!({
+            "action": "change-public-keys",
+            "publicKey": BASE64.encode(self.secret.public_key()),
+            "nonce": BASE64.encode(nonce),
+            "clientID": self.client_id,
+        });
+        (message, nonce)
+    }
+
+    pub fn accept_keys(&mut self, reply: &Value, nonce: &[u8; 24]) {
         assert_eq!(reply["success"], "true");
-        assert_eq!(reply["nonce"], BASE64.encode(increment_nonce(&nonce)));
+        assert_eq!(reply["nonce"], BASE64.encode(increment_nonce(nonce)));
         let key: [u8; 32] = BASE64
             .decode(reply["publicKey"].as_str().unwrap())
             .unwrap()
             .try_into()
             .unwrap();
         self.sealed = NaclBox::new(&self.secret, &key);
-        reply
     }
 
     /// The outer message of a request.
@@ -251,11 +257,22 @@ impl Client {
             envelope["triggerUnlock"] = "true".into();
         }
         let reply = self.raw(host, &envelope).expect("a reply");
+        self.open_reply(action, &reply, &nonce)
+    }
+
+    /// The decrypted reply to the request sent with `nonce`, or the error
+    /// envelope.
+    pub fn open_reply(
+        &self,
+        action: &str,
+        reply: &Value,
+        nonce: &[u8; 24],
+    ) -> Result<Value, Value> {
         assert_eq!(reply["action"], action);
         let Some(message) = reply["message"].as_str() else {
-            return Err(reply);
+            return Err(reply.clone());
         };
-        let expected = increment_nonce(&nonce);
+        let expected = increment_nonce(nonce);
         assert_eq!(reply["nonce"], BASE64.encode(expected));
         let plain = self
             .sealed
@@ -280,11 +297,15 @@ impl Client {
         self.request_with(host, action, payload, false)
     }
 
-    pub fn associate(&mut self, host: &mut Host) -> Result<Value, Value> {
-        let payload = json!({
+    pub fn association(&self) -> Value {
+        json!({
             "key": BASE64.encode(self.secret.public_key()),
             "idKey": self.id_key,
-        });
+        })
+    }
+
+    pub fn associate(&mut self, host: &mut Host) -> Result<Value, Value> {
+        let payload = self.association();
         let reply = self.request(host, "associate", payload);
         if let Ok(reply) = &reply {
             self.id = reply["id"].as_str().unwrap().to_owned();

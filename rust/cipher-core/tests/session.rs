@@ -880,11 +880,24 @@ fn another_safes_recovery_copy_is_not_merged() {
     FileStorage::new(&path)
         .write_copy(cipher_core::CopyKind::Recovery, &bytes, None)
         .unwrap();
-    let (s, unlocked) = Session::open(Faulty::new(&path), credentials()).unwrap();
+    // One that is damaged is not one that needs another password either.
+    FileStorage::new(&path)
+        .write_copy(cipher_core::CopyKind::Recovery, b"no safe", None)
+        .unwrap();
+    // Under another password it is only known to be foreign once opened.
+    other.set_credentials(Credentials::password("old")).unwrap();
+    let bytes = other.serialize(KdfSeed::Keep).unwrap();
+    FileStorage::new(&path)
+        .write_copy(cipher_core::CopyKind::Recovery, &bytes, None)
+        .unwrap();
+    let (mut s, unlocked) = Session::open(Faulty::new(&path), credentials()).unwrap();
+    assert_eq!(unlocked.unusable.len(), 2);
     assert_eq!(unlocked.unmerged.len(), 1);
+    let merged = s.merge_copy(&unlocked.unmerged[0], &Credentials::password("old"));
+    assert!(matches!(merged, Some(Err(ProblemKind::Unmergeable(_)))));
     assert!(!s.is_dirty());
     assert_eq!(session_titles(&s), ["a"]);
-    assert_eq!(recoveries(&s).len(), 1);
+    assert_eq!(recoveries(&s).len(), 3);
 }
 
 #[test]

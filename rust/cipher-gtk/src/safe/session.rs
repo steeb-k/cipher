@@ -12,9 +12,9 @@ use std::sync::{mpsc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cipher_core::{
-    Audit, AuditOptions, ChangeError, CreateError, Credentials, ExitOutcome, ExternalChanges,
-    FileStorage, Kdf, KeySource, MergeResult, NewSafe, NewSafeOptions, OpenError, OuterCipher,
-    Problem, ProblemKind, Report, Safe, Session, Status, Uuid, Version as KdbxVersion,
+    Audit, AuditOptions, ChangeError, CreateError, ExitOutcome, ExternalChanges, FileStorage, Kdf,
+    MergeResult, NewSafeOptions, OpenError, OuterCipher, Problem, ProblemKind, Report, Safe,
+    Session, Status, Storage as _, Uuid, Version as KdbxVersion,
 };
 use futures_channel::{mpsc as async_mpsc, oneshot};
 use futures_util::StreamExt;
@@ -25,52 +25,13 @@ use zeroize::Zeroizing;
 
 use super::snapshot::{versions, Changes, EntryDetail, Snapshot, Version};
 use super::worker::{self, Job, Message, Pending, Reply, Worker};
-
-/// A password and, if key providers are in use, the bytes they give.
-#[derive(Clone)]
-pub struct Key {
-    /// `None` is not the same as an empty one: other programs make safes that
-    /// have a key file and no password at all.
-    pub password: Option<Zeroizing<String>>,
-    pub composition: Option<Zeroizing<Vec<u8>>>,
-}
-
-impl Key {
-    pub fn password(password: &str) -> Self {
-        Self {
-            password: Some(Zeroizing::new(password.to_owned())),
-            composition: None,
-        }
-    }
-
-    fn has_composition(&self) -> bool {
-        self.composition
-            .as_ref()
-            .is_some_and(|bytes| !bytes.is_empty())
-    }
-
-    fn password_text(&self) -> &str {
-        self.password
-            .as_ref()
-            .map_or("", |password| password.as_str())
-    }
-
-    /// As the Python application gives them to pykeepass: the password field's
-    /// text, empty or not, and the key only if there are bytes in it.
-    pub(crate) fn credentials(&self) -> Credentials {
-        let credentials = Credentials::new(self.password.as_ref().map(|text| text.to_string()));
-        match &self.composition {
-            Some(bytes) if !bytes.is_empty() => {
-                credentials.with_key(bytes.to_vec(), KeySource::Fixed)
-            }
-            _ => credentials,
-        }
-    }
-}
+use crate::provider::key::{Key, TokenKey};
+use crate::provider::otp::TokenError;
 
 /// What becomes of one part of the key when it is changed.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub enum KeyChange<T> {
+    #[default]
     Keep,
     Remove,
     Set(T),
@@ -80,6 +41,66 @@ impl<T> KeyChange<T> {
     pub fn is_keep(&self) -> bool {
         matches!(self, Self::Keep)
     }
+
+    fn apply(self, part: &mut Option<T>) {
+        match self {
+            Self::Keep => {}
+            Self::Remove => *part = None,
+            Self::Set(new) => *part = Some(new),
+        }
+    }
+
+    /// Whether the key would have this part afterward.
+    pub fn leaves(&self, has: bool) -> bool {
+        match self {
+            Self::Keep => has,
+            Self::Remove => false,
+            Self::Set(_) => true,
+        }
+    }
+}
+
+/// What a change of credentials does to each part.
+#[derive(Clone, Default)]
+pub struct KeyChanges {
+    pub password: KeyChange<Zeroizing<String>>,
+    pub file: KeyChange<Zeroizing<Vec<u8>>>,
+    pub card: KeyChange<Zeroizing<Vec<u8>>>,
+    pub token: KeyChange<Arc<TokenKey>>,
+}
+
+/// Why a safe did not open.
+#[derive(Debug, thiserror::Error)]
+pub enum UnlockError {
+    #[error("{0}")]
+    Open(#[from] OpenError),
+    #[error("{0}")]
+    Token(#[from] TokenError),
+}
+
+/// Why a new safe was not made.
+#[derive(Debug, thiserror::Error)]
+pub enum NewSafeError {
+    #[error("{0}")]
+    Create(#[from] CreateError),
+    #[error("{0}")]
+    Token(#[from] TokenError),
+}
+
+/// Why the credentials were not changed.
+#[derive(Debug, thiserror::Error)]
+pub enum CredentialsError {
+    #[error("{0}")]
+    Change(#[from] ChangeError),
+    #[error("{0}")]
+    Token(#[from] TokenError),
+}
+
+/// A copy set aside of a safe.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CopyInfo {
+    pub name: String,
+    pub written: Option<SystemTime>,
 }
 
 /// What [`SafeSession::unlock`] did besides opening the safe.
@@ -88,7 +109,9 @@ pub struct UnlockInfo {
     /// Changes set aside earlier were taken in.
     pub recovered: bool,
     /// Recovery copies that do not open with this key.
-    pub unmerged: usize,
+    pub unmerged: Vec<CopyInfo>,
+    /// How many recovery copies no password would help with.
+    pub unusable: usize,
 }
 
 /// How [`SafeSession::synchronize`] went.
@@ -110,9 +133,53 @@ pub struct SafeDetails {
     pub size: Option<u64>,
     /// Seconds since 1970, of the file's last status change.
     pub changed: Option<i64>,
-    /// Something besides the password is needed to unlock it.
-    pub has_key: bool,
+    /// Which parts besides the password are needed to unlock it.
+    pub has_file: bool,
+    pub has_card: bool,
+    pub has_token: bool,
     pub has_password: bool,
+}
+
+/// The way to a safe's thread. The session object owns it, so that the thread
+/// ends with the session.
+pub(crate) struct Link {
+    jobs: mpsc::Sender<Job>,
+}
+
+/// A safe as other threads reach it: a place in the queue of its thread.
+#[derive(Clone)]
+pub struct SafeHandle(std::sync::Weak<Link>);
+
+impl SafeHandle {
+    /// Run `job` on the safe's thread and wait for it. `None` if the safe is
+    /// gone. Never to be called from the main loop.
+    pub(crate) fn run<T: Send + 'static>(
+        &self,
+        job: impl FnOnce(&mut Worker) -> T + Send + 'static,
+    ) -> Option<T> {
+        let (answer, result) = mpsc::channel();
+        let link = self.0.upgrade()?;
+        link.jobs
+            .send(Job {
+                pending: Pending::External,
+                run: Box::new(move |worker: &mut Worker| {
+                    let _ = answer.send(job(worker));
+                    Box::new(|| {}) as Reply
+                }),
+            })
+            .ok()?;
+        drop(link);
+        result.recv().ok()
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.0.strong_count() > 0
+    }
+
+    /// Whether both lead to the same session.
+    pub fn is(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
 }
 
 /// [`Problem`] as a property value.
@@ -180,7 +247,7 @@ mod imp {
         problem: PhantomData<Option<BoxedProblem>>,
 
         pub path: OnceCell<PathBuf>,
-        pub(super) jobs: OnceCell<mpsc::Sender<Job>>,
+        pub(super) link: OnceCell<Arc<Link>>,
         pub state_locked: Cell<bool>,
         pub state_dirty: Cell<bool>,
         pub state_problem: RefCell<Option<Problem>>,
@@ -250,7 +317,10 @@ impl SafeSession {
         let (out, mut messages) = async_mpsc::unbounded();
         let discarded = imp.discarded.clone();
         let jobs = worker::spawn(Worker::new(path, storage(path), discarded), out);
-        imp.jobs.set(jobs).expect("a new object has no worker");
+        assert!(
+            imp.link.set(Arc::new(Link { jobs })).is_ok(),
+            "a new object has no worker"
+        );
 
         let weak = session.downgrade();
         glib::MainContext::ref_thread_default().spawn_local(async move {
@@ -269,6 +339,17 @@ impl SafeSession {
             }
         });
         session
+    }
+
+    /// For the threads that serve the browser.
+    pub fn handle(&self) -> SafeHandle {
+        SafeHandle(
+            self.imp()
+                .link
+                .get()
+                .map(Arc::downgrade)
+                .unwrap_or_default(),
+        )
     }
 
     pub fn path(&self) -> PathBuf {
@@ -297,13 +378,16 @@ impl SafeSession {
     }
 
     /// Emitted after the snapshot was replaced by one that differs.
-    pub fn connect_changed(&self, callback: impl Fn(&Self, &Changes) + 'static) {
+    pub fn connect_changed(
+        &self,
+        callback: impl Fn(&Self, &Changes) + 'static,
+    ) -> glib::SignalHandlerId {
         self.connect_local("changed", false, move |values| {
             let session = values[0].get::<Self>().ok()?;
             let changes = values[1].get::<glib::BoxedAnyObject>().ok()?;
             callback(&session, &changes.borrow::<Changes>());
             None
-        });
+        })
     }
 
     /// Emitted when something went wrong that should not be able to, so that
@@ -419,7 +503,7 @@ impl SafeSession {
         match pending {
             Pending::Edit => imp.pending_edits.set(imp.pending_edits.get() + 1),
             Pending::Lock => imp.pending_locks.set(imp.pending_locks.get() + 1),
-            Pending::Other => {}
+            Pending::Other | Pending::External => {}
         }
         let (answer, result) = oneshot::channel();
         let job = Job {
@@ -431,8 +515,8 @@ impl SafeSession {
                 }) as Reply
             }),
         };
-        if let Some(jobs) = imp.jobs.get() {
-            if jobs.send(job).is_err() {
+        if let Some(link) = imp.link.get() {
+            if link.jobs.send(job).is_err() {
                 log::error!("The safe's thread is gone");
             }
         }
@@ -445,49 +529,58 @@ impl SafeSession {
         &self,
         key: Key,
         backup: Option<PathBuf>,
-    ) -> impl Future<Output = Option<Result<UnlockInfo, OpenError>>> {
-        self.send(Pending::Other, move |worker| {
-            if worker.path.extension().is_some_and(|ext| ext == "kdb") {
-                return Err(OpenError::Unsupported("the kdb format".into()));
-            }
-            let mut key = key;
-            let mut unlocked = worker.session.unlock(key.credentials());
-            // With an empty field, a key file can also be all there is.
-            if matches!(unlocked, Err(OpenError::WrongCredentials))
-                && key.has_composition()
-                && key.password_text().is_empty()
-            {
-                key.password = None;
-                unlocked = worker.session.unlock(key.credentials());
-            }
-            let unlocked = unlocked?;
-            worker.key = Some(key);
-            worker.changed = true;
+    ) -> impl Future<Output = Option<Result<UnlockInfo, UnlockError>>> {
+        self.send(Pending::Other, move |worker| worker.unlock(key, backup))
+    }
 
-            if let Some(backup) = backup {
-                if let Err(err) = back_up(&worker.path, &backup) {
-                    log::warn!("Could not save database backup: {err}");
-                }
-            }
-            let mut info = UnlockInfo {
-                recovered: !unlocked.recovered.is_empty(),
-                unmerged: unlocked.unmerged.len(),
-            };
-            info.recovered |= worker.merge_legacy_recovery();
-            Ok(info)
+    /// The recovery copies of the safe, the newest first. Can be asked for
+    /// while locked.
+    pub fn recovery_copies(&self) -> impl Future<Output = Option<Vec<CopyInfo>>> {
+        self.send(Pending::Other, |worker| {
+            let names = worker.session.recovery_copies().unwrap_or_else(|err| {
+                log::warn!("Could not look for recovery copies: {err}");
+                Vec::new()
+            });
+            worker.copy_infos(names)
         })
     }
 
+    /// Open the newest of `copies` that opens, in place of a file that is gone
+    /// or damaged.
+    pub fn unlock_from_copy(
+        &self,
+        copies: Vec<CopyInfo>,
+        key: Key,
+    ) -> impl Future<Output = Option<Result<(CopyInfo, UnlockInfo), UnlockError>>> {
+        self.send(Pending::Other, move |worker| {
+            worker.unlock_from_copy(copies, key)
+        })
+    }
+
+    /// Merge a recovery copy that was written under another password.
+    pub fn merge_copy(
+        &self,
+        name: String,
+        password: Zeroizing<String>,
+    ) -> impl Future<Output = Option<Result<(), ProblemKind>>> {
+        // Counted as an edit, so that quitting waits for it.
+        let done = self.send(Pending::Edit, move |worker| {
+            worker.merge_copy(&name, password)
+        });
+        async move { done.await.flatten() }
+    }
+
     /// Write a new safe at the path, replacing what is there, and open it.
-    pub fn create(&self, key: Key) -> impl Future<Output = Option<Result<(), CreateError>>> {
+    pub fn create(&self, key: Key) -> impl Future<Output = Option<Result<(), NewSafeError>>> {
         self.send(Pending::Other, move |worker| {
             let failed = |error: cipher_core::Error| {
                 CreateError::Failed(ProblemKind::Unsaveable(error.to_string()))
             };
-            let credentials = key.credentials();
-            let safe = Safe::create(NewSafeOptions::default())
-                .and_then(|new: NewSafe| new.unlock_with(credentials.clone()))
-                .map_err(failed)?;
+            let new = Safe::create(NewSafeOptions::default()).map_err(failed)?;
+            // Asked twice: a safe locked to an answer that the key does not
+            // give again could never be opened.
+            let credentials = key.verified_credentials(new.kdf_seed())?;
+            let safe = new.unlock_with(credentials).map_err(failed)?;
             let session = Session::create(storage(&worker.path), safe, true)?;
             worker.replace_session(session);
             worker.key = Some(key);
@@ -589,6 +682,20 @@ impl SafeSession {
         })
     }
 
+    /// Stop accepting what a paired browser shows, and write that.
+    pub fn revoke_browser_pairing(&self, name: String) -> impl Future<Output = Option<Status>> {
+        self.send(Pending::Other, move |worker| {
+            let report = worker.without_draft(|worker| {
+                worker
+                    .session
+                    .edit_and_save(|safe| safe.revoke_browser_pairing(&name))
+            });
+            worker.note(&report);
+            worker.changed = true;
+            report.status
+        })
+    }
+
     /// Write over whatever the file holds now.
     pub fn overwrite(&self) -> impl Future<Output = Option<Status>> {
         self.send(Pending::Other, |worker| {
@@ -598,11 +705,40 @@ impl SafeSession {
         })
     }
 
+    /// Write a safe that was opened from a recovery copy to the file. A file
+    /// that is good by now is merged with, and one that cannot be opened with
+    /// this key, or is another safe, is left alone: only a damaged one is
+    /// replaced, and kept as a copy.
+    pub fn save_copy_as_safe(&self) -> impl Future<Output = Option<Status>> {
+        self.send(Pending::Other, |worker| {
+            worker.without_draft(|worker| {
+                let report = worker.session.save();
+                worker.note(&report);
+                let damaged = matches!(
+                    &report.status,
+                    Status::Failed(Problem {
+                        kind: ProblemKind::Missing | ProblemKind::Unreadable(OpenError::Damaged(_)),
+                        ..
+                    })
+                );
+                if !damaged {
+                    return report.status;
+                }
+                let report = worker.session.overwrite();
+                worker.note(&report);
+                report.status
+            })
+        })
+    }
+
     /// Give up the changes made here for what the file holds. The error says
     /// why the file cannot be taken.
     pub fn load_theirs(&self) -> impl Future<Output = Option<Status>> {
         self.send(Pending::Other, |worker| {
-            let report = worker.without_draft(|worker| worker.session.discard_local_changes());
+            let report = worker.without_draft(|worker| {
+                worker.take_up_new_seed();
+                worker.session.discard_local_changes()
+            });
             worker.note(&report);
             // Also what only this side had changed is different now.
             worker.replaced = None;
@@ -617,13 +753,13 @@ impl SafeSession {
     ) -> impl Future<Output = Option<Result<MergeResult, ProblemKind>>> {
         // Counted as an edit, so that quitting waits for it.
         let done = self.send(Pending::Edit, move |worker| {
-            let credentials = worker.credentials()?;
             let bytes = match std::fs::read(&path) {
                 Ok(bytes) => bytes,
                 Err(err) => {
                     return Some(Err(ProblemKind::ReadFailed(err.kind(), err.to_string())));
                 }
             };
+            let credentials = worker.credentials_for(&bytes)?;
             let result =
                 worker.without_draft(|worker| worker.session.merge_from(&bytes, &credentials));
             worker.changed = true;
@@ -677,53 +813,11 @@ impl SafeSession {
     /// others stay as they were when the safe was unlocked.
     pub fn change_credentials(
         &self,
-        password: KeyChange<Zeroizing<String>>,
-        composition: KeyChange<Zeroizing<Vec<u8>>>,
-    ) -> impl Future<Output = Option<Result<(), ChangeError>>> {
+        changes: KeyChanges,
+    ) -> impl Future<Output = Option<Result<(), CredentialsError>>> {
         // Counted as an edit, so that quitting waits for it.
         self.send(Pending::Edit, move |worker| {
-            let Some(mut key) = worker.key.clone() else {
-                return Err(ChangeError::Locked);
-            };
-            match password {
-                KeyChange::Keep => {}
-                // Not `None`, which the Python application cannot open.
-                KeyChange::Remove => key.password = Some(Zeroizing::default()),
-                KeyChange::Set(password) => key.password = Some(password),
-            }
-            match composition {
-                KeyChange::Keep => {}
-                KeyChange::Remove => key.composition = None,
-                KeyChange::Set(bytes) => key.composition = Some(bytes),
-            }
-            // A safe that anyone can open is not worth the name.
-            if key.password_text().is_empty() && !key.has_composition() {
-                return Err(ChangeError::Refused(
-                    "there would be neither a password nor a key".into(),
-                ));
-            }
-            let credentials = key.credentials();
-            let result =
-                worker.without_draft(|worker| worker.session.change_credentials(credentials, None));
-            worker.changed = true;
-            // With an unconfirmed write the session keeps the new ones.
-            let in_use = match &result {
-                Ok(_) | Err(ChangeError::ChangedButUnsaved(_)) => true,
-                Err(ChangeError::Failed(problem)) => {
-                    matches!(problem.kind, ProblemKind::Unverified(_))
-                }
-                Err(_) => false,
-            };
-            if in_use {
-                worker.key = Some(key);
-            }
-            match result {
-                Ok(report) => {
-                    worker.note(&report);
-                    Ok(())
-                }
-                Err(err) => Err(err),
-            }
+            worker.change_credentials(changes)
         })
     }
 
@@ -745,7 +839,9 @@ impl SafeSession {
                 kdf: safe.kdf().ok(),
                 size: metadata.as_ref().map(std::fs::Metadata::len),
                 changed: metadata.as_ref().map(std::os::unix::fs::MetadataExt::ctime),
-                has_key: worker.key.as_ref().is_some_and(Key::has_composition),
+                has_file: worker.key.as_ref().is_some_and(|key| key.file.is_some()),
+                has_card: worker.key.as_ref().is_some_and(|key| key.card.is_some()),
+                has_token: worker.key.as_ref().is_some_and(|key| key.token.is_some()),
                 has_password: worker
                     .key
                     .as_ref()
@@ -764,6 +860,7 @@ impl SafeSession {
             if worker.discarded() {
                 let storage = worker.session.storage().clone();
                 worker.replace_session(Session::new(storage));
+                worker.key = None;
                 return None;
             }
             let outcome = worker.session.lock();
@@ -794,7 +891,7 @@ impl SafeSession {
         if self.imp().discarded.load(Ordering::SeqCst) {
             return None;
         }
-        let jobs = self.imp().jobs.get()?;
+        let jobs = &self.imp().link.get()?.jobs;
         let (answer, result) = mpsc::channel();
         let job = Job {
             pending: Pending::Other,
@@ -823,6 +920,237 @@ fn back_up(path: &Path, directory: &Path) -> std::io::Result<()> {
 }
 
 impl Worker {
+    fn copy_infos(&self, names: Vec<String>) -> Vec<CopyInfo> {
+        let mut copies: Vec<CopyInfo> = names
+            .into_iter()
+            .map(|name| CopyInfo {
+                written: self.session.storage().copy_modified(&name).ok(),
+                name,
+            })
+            .collect();
+        copies.sort_by_key(|copy| std::cmp::Reverse(copy.written));
+        copies
+    }
+
+    /// The KDF seed to ask a YubiKey about, if the key has one.
+    fn seed_of_copy(&self, key: &Key, name: &str) -> Result<Vec<u8>, OpenError> {
+        if key.token.is_none() {
+            return Ok(Vec::new());
+        }
+        let bytes = self.session.storage().read_copy(name)?;
+        Ok(cipher_core::kdf_seed(&bytes)?)
+    }
+
+    fn unlock(&mut self, key: Key, backup: Option<PathBuf>) -> Result<UnlockInfo, UnlockError> {
+        if self.path.extension().is_some_and(|ext| ext == "kdb") {
+            return Err(OpenError::Unsupported("the kdb format".into()).into());
+        }
+        let mut key = key;
+        let seed = if key.token.is_some() {
+            self.session.kdf_seed()?
+        } else {
+            Vec::new()
+        };
+        let mut unlocked = self.session.unlock(key.credentials(&seed)?);
+        // With an empty field, a key file can also be all there is.
+        if matches!(unlocked, Err(OpenError::WrongCredentials))
+            && key.has_parts()
+            && key.password_text().is_empty()
+        {
+            key.password = None;
+            unlocked = self.session.unlock(key.credentials(&seed)?);
+        }
+        let unlocked = unlocked?;
+        self.key = Some(key);
+        self.changed = true;
+
+        if let Some(backup) = backup {
+            if let Err(err) = back_up(&self.path, &backup) {
+                log::warn!("Could not save database backup: {err}");
+            }
+        }
+        let mut recovered = !unlocked.recovered.is_empty();
+        let unmerged = self.take_up_copies(unlocked.unmerged, &seed, &mut recovered);
+        recovered |= self.merge_legacy_recovery();
+        Ok(UnlockInfo {
+            recovered,
+            unmerged: self.copy_infos(unmerged),
+            unusable: unlocked.unusable.len(),
+        })
+    }
+
+    /// With a YubiKey, a copy with another seed needs another answer before it
+    /// is known not to open. Returns those that do not.
+    fn take_up_copies(
+        &mut self,
+        names: Vec<String>,
+        seed: &[u8],
+        recovered: &mut bool,
+    ) -> Vec<String> {
+        let Some(key) = self.key.clone().filter(|key| key.token.is_some()) else {
+            return names;
+        };
+        names
+            .into_iter()
+            .filter(|name| {
+                let merged = self
+                    .seed_of_copy(&key, name)
+                    .ok()
+                    .filter(|other| other != seed)
+                    .and_then(|other| key.credentials(&other).ok())
+                    .and_then(|credentials| self.session.merge_copy(name, &credentials))
+                    .is_some_and(|result| result.is_ok());
+                *recovered |= merged;
+                !merged
+            })
+            .collect()
+    }
+
+    fn unlock_from_copy(
+        &mut self,
+        copies: Vec<CopyInfo>,
+        key: Key,
+    ) -> Result<(CopyInfo, UnlockInfo), UnlockError> {
+        let mut first_error = None;
+        for copy in copies {
+            let seed = match self.seed_of_copy(&key, &copy.name) {
+                Ok(seed) => seed,
+                Err(err) => {
+                    first_error.get_or_insert(UnlockError::Open(err));
+                    continue;
+                }
+            };
+            let mut key = key.clone();
+            let mut unlocked = self
+                .session
+                .unlock_from_copy(&copy.name, key.credentials(&seed)?);
+            if matches!(unlocked, Err(OpenError::WrongCredentials))
+                && key.has_parts()
+                && key.password_text().is_empty()
+            {
+                key.password = None;
+                unlocked = self
+                    .session
+                    .unlock_from_copy(&copy.name, key.credentials(&seed)?);
+            }
+            match unlocked {
+                Ok(unlocked) => {
+                    self.key = Some(key);
+                    self.changed = true;
+                    let mut recovered = true;
+                    let unmerged = self.take_up_copies(unlocked.unmerged, &seed, &mut recovered);
+                    let info = UnlockInfo {
+                        recovered,
+                        unmerged: self.copy_infos(unmerged),
+                        unusable: unlocked.unusable.len(),
+                    };
+                    return Ok((copy, info));
+                }
+                Err(err) => {
+                    // A wrong password says more than a damaged copy.
+                    if err == OpenError::WrongCredentials || first_error.is_none() {
+                        first_error = Some(err.into());
+                    }
+                }
+            }
+        }
+        Err(first_error.unwrap_or(UnlockError::Open(OpenError::NotFound)))
+    }
+
+    fn merge_copy(
+        &mut self,
+        name: &str,
+        password: Zeroizing<String>,
+    ) -> Option<Result<(), ProblemKind>> {
+        let key = self.key.clone()?;
+        let with_parts = Key {
+            password: Some(password.clone()),
+            ..key
+        };
+        // The copy may be from before the safe was given its other parts.
+        let password_only = Key::password(&password);
+        let mut result = None;
+        for key in [with_parts, password_only] {
+            let credentials = match self
+                .seed_of_copy(&key, name)
+                .map_err(ProblemKind::Unreadable)
+                .and_then(|seed| {
+                    key.credentials(&seed)
+                        .map_err(|err| ProblemKind::Unsaveable(err.to_string()))
+                }) {
+                Ok(credentials) => credentials,
+                Err(err) => return Some(Err(err)),
+            };
+            let merged = self.without_draft(|worker| worker.session.merge_copy(name, &credentials));
+            result = merged.map(|merged| merged.map(drop));
+            if !matches!(
+                result,
+                Some(Err(ProblemKind::Unreadable(OpenError::WrongCredentials)))
+            ) {
+                break;
+            }
+        }
+        self.changed = true;
+        self.external = true;
+        self.replaced = None;
+        result
+    }
+
+    fn change_credentials(&mut self, changes: KeyChanges) -> Result<(), CredentialsError> {
+        let Some(mut key) = self.key.clone() else {
+            return Err(ChangeError::Locked.into());
+        };
+        match changes.password {
+            KeyChange::Keep => {}
+            // Not `None`, which the Python application cannot open.
+            KeyChange::Remove => key.password = Some(Zeroizing::default()),
+            KeyChange::Set(password) => key.password = Some(password),
+        }
+        let new_token = matches!(changes.token, KeyChange::Set(_));
+        changes.file.apply(&mut key.file);
+        changes.card.apply(&mut key.card);
+        changes.token.apply(&mut key.token);
+        // A safe that anyone can open is not worth the name.
+        if key.password_text().is_empty() && !key.has_parts() {
+            return Err(
+                ChangeError::Refused("there would be neither a password nor a key".into()).into(),
+            );
+        }
+        // With a YubiKey the seed stays, and the answer has to be to it.
+        let seed = if key.token.is_some() {
+            self.session.kdf_seed().map_err(|_| ChangeError::Locked)?
+        } else {
+            Vec::new()
+        };
+        let credentials = if new_token {
+            key.verified_credentials(&seed)?
+        } else {
+            key.kept_credentials(&seed)?
+        };
+        let challenge = key.token.is_some().then_some(seed.as_slice());
+        let result =
+            self.without_draft(|worker| worker.session.change_credentials(credentials, challenge));
+        self.changed = true;
+        // With an unconfirmed write the session keeps the new ones.
+        let in_use = match &result {
+            Ok(_) | Err(ChangeError::ChangedButUnsaved(_)) => true,
+            Err(ChangeError::Failed(problem)) => {
+                matches!(problem.kind, ProblemKind::Unverified(_))
+            }
+            Err(_) => false,
+        };
+        if in_use {
+            self.key = Some(key);
+        }
+        match result {
+            Ok(report) => {
+                self.note(&report);
+                Ok(())
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+
     fn end(&mut self) -> Option<ExitOutcome> {
         if self.discarded() {
             return None;
@@ -859,6 +1187,14 @@ impl Worker {
             self.session.poll()
         };
         self.note(&report);
+        if manual {
+            if let Some(reopened) = self.take_up_new_seed() {
+                report = Report {
+                    status: Status::Unchanged,
+                    external: Some(reopened),
+                };
+            }
+        }
         if save && !self.discarded() && self.session.is_dirty() {
             let external = report.external.take();
             report = self.session.save();
@@ -881,12 +1217,51 @@ impl Worker {
         }
     }
 
+    /// The safe was given another KDF seed elsewhere, so that the YubiKey's
+    /// answer to the old one does not open it anymore. Ask for the new one and
+    /// merge. Only on the user's request, since the key may want to be touched.
+    fn take_up_new_seed(&mut self) -> Option<ExternalChanges> {
+        let changed = |problem: &Problem| problem.kind == ProblemKind::SeedChanged;
+        let key = self.key.clone().filter(|key| key.token.is_some())?;
+        // Said once by a look at the file, and then kept as the problem.
+        if !self.session.problem().is_some_and(changed) {
+            return None;
+        }
+        let seed = self.session.file_kdf_seed().ok()?;
+        let credentials = match key.credentials(&seed) {
+            Ok(credentials) => credentials,
+            Err(err) => {
+                log::warn!("Could not ask the YubiKey: {err}");
+                return None;
+            }
+        };
+        match self.session.reopen_with(credentials) {
+            Ok(report) => {
+                self.note(&report);
+                report.external
+            }
+            Err(err) => {
+                log::warn!("The safe with a new seed does not open: {err}");
+                None
+            }
+        }
+    }
+
     /// Takes in what the Python application could not save last time.
     fn merge_legacy_recovery(&mut self) -> bool {
         let path = legacy_recovery_path(&self.path);
-        let (Ok(bytes), Some(credentials)) = (std::fs::read(&path), self.credentials()) else {
+        let Ok(bytes) = std::fs::read(&path) else {
             return false;
         };
+        let Some(credentials) = self.credentials_for(&bytes) else {
+            return false;
+        };
+        // It goes by the path, where another safe may have been then.
+        let root = self.session.safe().and_then(Safe::root_uuid);
+        if !Safe::open(&bytes, credentials.clone()).is_ok_and(|other| other.root_uuid() == root) {
+            log::warn!("{} is not merged: not this safe's", path.display());
+            return false;
+        }
         match self.session.merge_from(&bytes, &credentials) {
             Some(Ok(_)) => {}
             // Left where it is, to be tried again at the next unlock.

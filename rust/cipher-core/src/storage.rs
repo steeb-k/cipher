@@ -397,6 +397,11 @@ impl FileStorage {
         }
     }
 
+    /// When the copy was written, to tell the user which one it is.
+    pub fn copy_modified(&self, name: &str) -> io::Result<std::time::SystemTime> {
+        fs::metadata(self.copy_path(name)?)?.modified()
+    }
+
     /// The path as given.
     pub fn path(&self) -> &Path {
         &self.path

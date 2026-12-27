@@ -301,6 +301,8 @@ impl EntryPage {
         self.action_set_enabled("entry.password_history", item.history > 0);
         // TODO favicons: needs an HTTP client.
         self.action_set_enabled("entry.download_icon", false);
+        imp.download_icon_button
+            .set_tooltip_text(Some(&gettext("Downloading icons is not available yet")));
     }
 
     /// Sends what is typed from now on.

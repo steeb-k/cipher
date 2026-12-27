@@ -26,6 +26,11 @@ serde_json = "1"
 # The crate that zxcvbn-rs-py 0.2.0 wraps, at the version built into the
 # Python application's wheel, so that scores match exactly.
 zxcvbn = "=3.1.0"
+cryptoki = "0.12.1"
+nusb = "0.2.10"
+sha1 = "0.11"
+hmac = "0.13"
+thiserror = "2"
 
 [build-dependencies]
 glib-build-tools = "0.22"
@@ -33,7 +38,12 @@ glib-build-tools = "0.22"
 roxmltree = "0.21"
 
 [dev-dependencies]
+base64 = "0.22"
+getrandom = "0.3"
+hmac = "0.13"
 serde_json = "1"
+sha1 = "0.11"
+test-pkcs11 = { path = "../test-pkcs11" }
 
 [[test]]
 name = "shell"
@@ -42,6 +52,14 @@ harness = false
 
 [[test]]
 name = "safes"
+harness = false
+
+[[test]]
+name = "providers"
+harness = false
+
+[[test]]
+name = "browser"
 harness = false
 
 [[test]]

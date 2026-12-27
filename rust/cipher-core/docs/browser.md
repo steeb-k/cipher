@@ -23,6 +23,10 @@ A change that is answered with an error is not in the safe, in memory either.
 exception is a file that was replaced but could not be read back: the browser is
 told of a failure, and the change stays, as it may be in the file.
 
+`handle` is `start` and, for a pairing, `finish`. A transport that has to keep
+answering while the user is being asked calls the two itself: `start` never
+waits, and hands back a `PendingPairing`; dropping it withdraws the question.
+
 `handle` borrows its host until the reply is there, also while the user is being
 asked, so every connection needs a host of its own that shares the application's
 state and holds no lock or `RefCell` borrow across the question. Saving happens

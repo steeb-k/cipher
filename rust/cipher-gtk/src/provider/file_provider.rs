@@ -15,6 +15,9 @@ use zeroize::Zeroizing;
 use crate::config_manager;
 use crate::safe::KeyChange;
 
+/// The provider's name in the saved configuration, as in Python.
+pub const CONFIG_NAME: &str = "FileProvider";
+
 /// Bytes of a generated key file.
 const KEYFILE_BYTES: usize = 128;
 
@@ -157,7 +160,7 @@ impl KeyfileRow {
             );
         });
         let remembered = safe
-            .and_then(|safe| config_manager::get_provider_config(safe, "FileProvider"))
+            .and_then(|safe| config_manager::get_provider_config(safe, CONFIG_NAME))
             .and_then(|config| Some(PathBuf::from(config.get("url")?.as_str()?)));
         if let Some(path) = remembered.filter(|path| path.exists()) {
             this.select(&path);

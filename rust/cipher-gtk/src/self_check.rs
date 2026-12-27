@@ -482,7 +482,9 @@ fn check_widgets(host: &adw::ApplicationWindow, failures: &mut Vec<String>) {
     use crate::create_database::CreateDatabase;
     use crate::entry_row::EntryRow;
     use crate::group_row::GroupRow;
-    use crate::provider::yubikey_provider::{self, YubiKeyInfo};
+    use crate::provider::pkcs11_provider::SmartCardRow;
+    use crate::provider::sim::{SimKey, SimKeys};
+    use crate::provider::yubikey_provider::{YubiKeyInfo, YubiKeyRow};
     use crate::widgets::add_list_box::AddListBox;
     use crate::widgets::error_revealer::ErrorRevealer;
     use crate::widgets::password_level_bar::PasswordLevelBar;
@@ -605,24 +607,39 @@ fn check_widgets(host: &adw::ApplicationWindow, failures: &mut Vec<String>) {
         progress.content().as_ref() == Some(content.upcast_ref()),
     );
 
-    let keys = [YubiKeyInfo::new("YubiKey 5", 123456, 2)];
-    let unlock = yubikey_provider::unlock_row(&keys);
-    let create = yubikey_provider::create_row(&keys);
+    // A simulated key, so that no device is looked for.
+    crate::provider::set_yubikeys(std::sync::Arc::new(SimKeys(vec![SimKey::new(
+        123456,
+        None,
+        Some(b"self check"),
+    )])));
+    let unlock = YubiKeyRow::for_unlocking(None);
+    let create = YubiKeyRow::for_creating();
+    let smart_card = SmartCardRow::for_creating();
     let group = adw::PreferencesGroup::new();
-    group.add(&unlock);
-    group.add(&create);
+    group.add(unlock.widget());
+    group.add(create.widget());
+    group.add(smart_card.widget());
     host.set_content(Some(&group));
     host.present();
-    spin(Duration::from_millis(200));
+    spin(Duration::from_millis(300));
     let listed = unlock
+        .widget()
         .model()
         .and_then(|model| model.item(1))
         .and_downcast::<YubiKeyInfo>();
     check(
         "YubiKey rows list a key and preselect none",
         listed.is_some_and(|info| info.label() == "YubiKey 5 [123456] - Slot 2")
-            && unlock.selected() == 0
-            && create.selected() == 0,
+            && unlock.widget().is_visible()
+            && unlock.widget().selected() == 0
+            && create.widget().selected() == 0
+            && unlock.token().is_none(),
     );
+    check(
+        "The smart card row offers no card until one is read",
+        smart_card.widget().selected() == 0 && smart_card.selected_label().is_none(),
+    );
+    crate::provider::set_yubikeys(std::sync::Arc::new(crate::provider::otp::NoKeys));
     host.set_content(gtk::Widget::NONE);
 }

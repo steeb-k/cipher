@@ -11,6 +11,8 @@ const readline = require('readline');
 const assert = require('assert');
 
 const extension = process.argv[2];
+// Against the running application the clock is the real one.
+const live = process.argv[3] === 'live';
 const errors = [];
 const storage = {};
 const context = vm.createContext({
@@ -36,6 +38,8 @@ const context = vm.createContext({
         }
     }, getTabFromId: () => undefined },
     browserAction: { showDefault: () => {} },
+    // From credentials.js, which is not loaded.
+    credentials: { clearSubmittedCredentials: async () => {} },
     page: {
         settings: { connectionMethod: undefined, downloadFaviconAfterSave: false },
         clearAllLogins: () => {},
@@ -91,7 +95,12 @@ async function main() {
     assert.strictEqual(entries[0].password, 'secret');
     context.uuid = entries[0].uuid;
 
-    assert.strictEqual(await run('return await keepass.getTotp(tab, [ uuid, "" ])'), '996554');
+    const totp = await run('return await keepass.getTotp(tab, [ uuid, "" ])');
+    if (live) {
+        assert.match(totp, /^[0-9]{6}$/);
+    } else {
+        assert.strictEqual(totp, '996554');
+    }
     assert.strictEqual((await run('return await keepass.generatePassword(tab)')).length, 16);
 
     assert.strictEqual(

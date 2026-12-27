@@ -56,6 +56,7 @@ else
         WAYLAND_DISPLAY="$SOCKET" GDK_BACKEND=wayland GDK_DEBUG=no-portals \
         ADW_DISABLE_PORTAL=1 GTK_A11Y=none GSK_RENDERER=cairo \
         GSETTINGS_BACKEND=memory GIO_USE_VFS=local \
+        CIPHER_PKCS11_LIB="$T/no-pkcs11.so" \
         dbus-run-session --config-file="$T/bus.conf" -- "$@"
     status=$?
 fi

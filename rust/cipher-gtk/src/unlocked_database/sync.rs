@@ -34,6 +34,7 @@ struct Pending {
 
 #[derive(Default)]
 pub struct State {
+    put_back: Cell<bool>,
     autosave: RefCell<Option<glib::SourceId>>,
     /// The first change that the timer is waiting with.
     since: Cell<Option<Instant>>,
@@ -198,9 +199,15 @@ impl UnlockedDatabase {
         self.run_synchronize(manual, save, on_done.into_iter().collect());
     }
 
+    /// The next save also writes a file that is gone.
+    pub(super) fn put_back_with_next_save(&self) {
+        self.imp().sync.put_back.set(true);
+    }
+
     fn run_synchronize(&self, manual: bool, save: bool, done: Vec<Done>) {
         let session = self.session();
-        let outcome = session.synchronize(manual, save, manual);
+        let put_back = self.imp().sync.put_back.take() && save;
+        let outcome = session.synchronize(manual, save, manual || put_back);
         let weak = self.downgrade();
         self.spawn(async move {
             let outcome = outcome.await;

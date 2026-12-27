@@ -3,6 +3,12 @@
 
 use adw::prelude::*;
 use adw::subclass::prelude::*;
+use cipher_core::Status;
+use gettextrs::gettext;
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use crate::safe::SafeSession;
 use gtk::{gio, glib};
 use serde_json::Map;
 
@@ -15,6 +21,8 @@ mod imp {
     #[derive(Default, gtk::CompositeTemplate)]
     #[template(resource = "/org/gnome/World/Secrets/gtk/settings_dialog.ui")]
     pub struct SettingsDialog {
+        #[template_child]
+        pub section_browser: TemplateChild<adw::PreferencesGroup>,
         #[template_child]
         pub _clear_button: TemplateChild<gtk::Button>,
         #[template_child]
@@ -138,6 +146,158 @@ fn tray_action(settings: &gio::Settings, key: &'static str) -> gio::SimpleAction
     action
 }
 
+pub const PAIRED_BROWSERS: &str = "paired-browsers";
+
+impl SettingsDialog {
+    /// List the browsers that the open safe accepts, each with a way to stop
+    /// accepting it. `None` while no safe is unlocked.
+    pub fn show_paired_browsers(&self, session: Option<SafeSession>) {
+        let list = adw::ExpanderRow::new();
+        list.set_widget_name(PAIRED_BROWSERS);
+        list.set_title(&gettext("Paired Browsers"));
+        self.imp().section_browser.add(&list);
+        let Some(session) = session.filter(|session| !session.is_locked()) else {
+            list.set_subtitle(&gettext("Unlock a safe to see the browsers paired with it"));
+            list.set_sensitive(false);
+            return;
+        };
+        let paired = Rc::new(PairedBrowsers {
+            session,
+            dialog: self.downgrade(),
+            list: list.downgrade(),
+            rows: RefCell::default(),
+        });
+        paired.clone().refresh();
+        // Another device or a browser may add and remove pairings meanwhile.
+        let session = paired.session.clone();
+        let follow = Rc::downgrade(&paired);
+        let refresh = move || {
+            if let Some(paired) = follow.upgrade() {
+                paired.refresh();
+            }
+        };
+        let handlers = [
+            session.connect_changed({
+                let refresh = refresh.clone();
+                move |_, _| refresh()
+            }),
+            session.connect_notify_local(Some("dirty"), move |_, _| refresh()),
+        ];
+        let state = RefCell::new(Some((paired, handlers)));
+        list.connect_destroy(move |_| {
+            if let Some((paired, handlers)) = state.take() {
+                for handler in handlers {
+                    paired.session.disconnect(handler);
+                }
+            }
+        });
+    }
+}
+
+/// The rows of the browsers that the safe accepts.
+struct PairedBrowsers {
+    session: SafeSession,
+    dialog: glib::WeakRef<SettingsDialog>,
+    list: glib::WeakRef<adw::ExpanderRow>,
+    rows: RefCell<Vec<(String, adw::ActionRow)>>,
+}
+
+impl PairedBrowsers {
+    fn refresh(self: Rc<Self>) {
+        let pairings = self.session.read(|safe| safe.browser_pairings());
+        glib::spawn_future_local(async move {
+            let Some(pairings) = pairings.await else {
+                return;
+            };
+            let Some(list) = self.list.upgrade() else {
+                return;
+            };
+            let names: Vec<String> = pairings.into_iter().map(|pairing| pairing.name).collect();
+            let mut rows = self.rows.borrow_mut();
+            for (_, row) in rows.extract_if(.., |(name, _)| !names.contains(name)) {
+                list.remove(&row);
+            }
+            for name in &names {
+                if !rows.iter().any(|(there, _)| there == name) {
+                    let row = self.row(name);
+                    list.add_row(&row);
+                    rows.push((name.clone(), row));
+                }
+            }
+            if rows.is_empty() {
+                none_paired(&list);
+            } else {
+                list.set_subtitle("");
+                list.set_enable_expansion(true);
+            }
+        });
+    }
+
+    fn row(self: &Rc<Self>, name: &str) -> adw::ActionRow {
+        let row = adw::ActionRow::new();
+        row.set_use_markup(false);
+        row.set_title(name);
+        let revoke = gtk::Button::from_icon_name("user-trash-symbolic");
+        revoke.set_tooltip_text(Some(&gettext("Revoke Access")));
+        revoke.set_valign(gtk::Align::Center);
+        revoke.add_css_class("flat");
+        row.add_suffix(&revoke);
+        let (paired, name) = (Rc::downgrade(self), name.to_owned());
+        revoke.connect_clicked(move |button| {
+            let Some(paired) = paired.upgrade() else {
+                return;
+            };
+            button.set_sensitive(false);
+            let done = paired.session.revoke_browser_pairing(name.clone());
+            let button = button.downgrade();
+            glib::spawn_future_local(async move {
+                if matches!(done.await, Some(Status::Written | Status::Unchanged)) {
+                    paired.refresh();
+                    return;
+                }
+                if let Some(dialog) = paired.dialog.upgrade() {
+                    dialog.add_toast(adw::Toast::new(&gettext("Could not save Safe")));
+                }
+                // Still accepted, so still listed.
+                if let Some(button) = button.upgrade() {
+                    button.set_sensitive(true);
+                }
+            });
+        });
+        row
+    }
+}
+
+fn none_paired(list: &adw::ExpanderRow) {
+    list.set_subtitle(&gettext("No browser is paired with this safe"));
+    list.set_expanded(false);
+    list.set_enable_expansion(false);
+}
+
+/// Shows the setting as off and grays out its row.
+fn unavailable_action(key: &str) -> gio::SimpleAction {
+    let action = gio::SimpleAction::new_stateful(key, None, &false.to_variant());
+    action.set_enabled(false);
+    action
+}
+
+/// Says under each grayed row why it is.
+fn explain_unavailable(widget: &gtk::Widget) {
+    if let Some(row) = widget.downcast_ref::<adw::SwitchRow>() {
+        let key = row
+            .action_name()
+            .and_then(|name| name.strip_prefix("settings.").map(str::to_owned));
+        if key.is_some_and(|key| crate::features::unavailable(&key)) {
+            row.set_subtitle(&gettext("Not available in this version yet"));
+        }
+    }
+    let mut child = widget.first_child();
+    while let Some(widget) = child {
+        explain_unavailable(&widget);
+        child = widget.next_sibling();
+    }
+}
+
 impl Default for SettingsDialog {
     fn default() -> Self {
         glib::Object::new()
@@ -151,6 +311,10 @@ impl SettingsDialog {
         let settings = config_manager::new_settings();
 
         for key in SWITCH_KEYS {
+            if crate::features::unavailable(key) {
+                group.add_action(&unavailable_action(key));
+                continue;
+            }
             if TRAY_KEYS.contains(key) {
                 group.add_action(&tray_action(&settings, key));
                 continue;
@@ -196,5 +360,7 @@ impl SettingsDialog {
         });
 
         self.insert_action_group("settings", Some(&group));
+        // The rows are not reachable before the dialog is shown.
+        self.connect_map(|dialog| explain_unavailable(dialog.upcast_ref()));
     }
 }

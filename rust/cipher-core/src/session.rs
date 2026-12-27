@@ -158,8 +158,13 @@ pub struct Unlocked {
     /// Recovery copies merged in that the file lacked something of. They are
     /// removed once a save has succeeded.
     pub recovered: Vec<String>,
-    /// Recovery copies that could not be merged and were left where they are.
+    /// Recovery copies that do not open with these credentials. They were left
+    /// where they are, for [`Session::merge_copy`].
     pub unmerged: Vec<String>,
+    /// Recovery copies that other credentials would not help with: they are
+    /// damaged, cannot be read or merged, or are of another safe that was at
+    /// this path. They were left where they are.
+    pub unusable: Vec<String>,
 }
 
 /// How [`Session::save_before_exit`] left things.
@@ -596,20 +601,20 @@ impl Open {
 
     /// Make sure there is a recovery copy of what is in memory.
     fn set_aside(&mut self, storage: &impl Storage) -> Result<String, String> {
-        if let (true, Some((name, written))) = (self.recovery_current, &self.recovery) {
-            // Another session may have merged it in and removed it.
-            if storage
-                .read_copy(name)
-                .is_ok_and(|bytes| digest(&bytes) == *written)
-            {
-                return Ok(name.clone());
-            }
+        // Another session may have merged it in and removed it, or written its
+        // own changes to it. Those are not in memory here, so such a copy is
+        // left alone and another one made.
+        let known = self.recovery.as_ref().and_then(|(name, written)| {
+            let there = storage.read_copy(name).ok()?;
+            (digest(&there) == *written).then(|| name.clone())
+        });
+        if let (true, Some(name)) = (self.recovery_current, &known) {
+            return Ok(name.clone());
         }
         let bytes =
             Self::verified_bytes(&mut self.safe, KdfSeed::Keep).map_err(|kind| kind.to_string())?;
-        let replacing = self.recovery.as_ref().map(|(name, _)| name.as_str());
         let name = storage
-            .write_copy(CopyKind::Recovery, &bytes, replacing)
+            .write_copy(CopyKind::Recovery, &bytes, known.as_deref())
             .map_err(|error| error.to_string())?;
         if !storage.read_copy(&name).is_ok_and(|back| back == bytes) {
             return Err("the recovery copy does not read back".to_owned());
@@ -675,9 +680,6 @@ impl Open {
         let bytes = match storage.read() {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                if self.baseline.is_none() {
-                    return Ok(changes);
-                }
                 if overwrite {
                     self.give_up_file(None);
                     return Ok(changes);
@@ -952,6 +954,12 @@ impl Open {
         Ok((result, changed))
     }
 
+    /// A safe of its own that has a copy's name, because it was at this path
+    /// before, is none of this one's.
+    fn is_same_safe(&self, other: &Safe) -> bool {
+        other.root_uuid() == self.safe.root_uuid()
+    }
+
     fn merge_recovery_copies(&mut self, storage: &impl Storage) -> Unlocked {
         let mut outcome = Unlocked::default();
         let Ok(names) = storage.copies(CopyKind::Recovery) else {
@@ -961,16 +969,22 @@ impl Open {
             if self.merged_copies.iter().any(|(merged, _)| *merged == name) {
                 continue;
             }
-            let other = storage.read_copy(&name).ok().and_then(|bytes| {
-                let other = open_checked(&bytes, &self.safe.credentials).ok()?;
-                // A safe of its own that happens to have such a name is none
-                // of this one's.
-                (other.root_uuid() == self.safe.root_uuid()).then_some((other, digest(&bytes)))
-            });
-            let Some((other, found)) = other else {
-                outcome.unmerged.push(name);
+            let Ok(bytes) = storage.read_copy(&name) else {
+                outcome.unusable.push(name);
                 continue;
             };
+            let other = match open_checked(&bytes, &self.safe.credentials) {
+                Ok(other) if self.is_same_safe(&other) => other,
+                Err(OpenError::WrongCredentials) => {
+                    outcome.unmerged.push(name);
+                    continue;
+                }
+                _ => {
+                    outcome.unusable.push(name);
+                    continue;
+                }
+            };
+            let found = digest(&bytes);
             match self.merge_in(other) {
                 Ok((_, true)) => {
                     self.merged_copies.push((name.clone(), found));
@@ -982,7 +996,7 @@ impl Open {
                     let _ = storage.remove_copy(&name);
                 }
                 Ok((_, false)) => self.merged_copies.push((name, found)),
-                Err(_) => outcome.unmerged.push(name),
+                Err(_) => outcome.unusable.push(name),
             }
         }
         outcome
@@ -1124,9 +1138,9 @@ impl<S: Storage> Session<S> {
     }
 
     /// Unlock with a recovery copy in place of the safe's file, for when that
-    /// is gone or damaged. The session is dirty: [`save`](Self::save) writes a
-    /// file that is gone and merges with one that is good, and a damaged one
-    /// takes [`overwrite`](Self::overwrite).
+    /// is gone or damaged. The session is dirty: [`save`](Self::save) merges
+    /// with a file that is good by then, and one that is still gone or damaged
+    /// takes [`overwrite`](Self::overwrite), since it may be on its way.
     pub fn unlock_from_copy(
         &mut self,
         name: &str,
@@ -1141,6 +1155,10 @@ impl<S: Storage> Session<S> {
         open.dirty = true;
         open.merged_copies.push((name.to_owned(), digest(&bytes)));
         let mut unlocked = open.merge_recovery_copies(&self.storage);
+        // While nothing is added, this is the copy of what is in memory; and
+        // what is added goes into it instead of into one more.
+        open.recovery = Some((name.to_owned(), digest(&bytes)));
+        open.recovery_current = unlocked.recovered.is_empty();
         unlocked.recovered.insert(0, name.to_owned());
         self.open = Some(open);
         self.problem = None;
@@ -1519,8 +1537,8 @@ impl<S: Storage> Session<S> {
     }
 
     /// Merge one of the copies in [`Unlocked::unmerged`], with the credentials
-    /// it was written with. It is removed after the next save. `None` if
-    /// locked.
+    /// it was written with. It is removed after the next save. Refused if it is
+    /// a copy of another safe. `None` if locked.
     pub fn merge_copy(
         &mut self,
         name: &str,
@@ -1536,9 +1554,17 @@ impl<S: Storage> Session<S> {
                 )));
             }
         };
-        let result = self.merge_from(&bytes, credentials)?;
+        let open = self.unlocked()?;
+        let result = open_checked(&bytes, credentials)
+            .map_err(ProblemKind::Unreadable)
+            .and_then(|other| {
+                if open.is_same_safe(&other) {
+                    Ok(open.merge_in(other)?.0)
+                } else {
+                    Err(ProblemKind::Unmergeable("it is another safe".to_owned()))
+                }
+            });
         if result.is_ok() {
-            let open = self.unlocked()?;
             open.merged_copies.push((name.to_owned(), digest(&bytes)));
             // Removed by the next save, which there has to be.
             open.dirty = true;

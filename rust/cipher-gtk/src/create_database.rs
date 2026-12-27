@@ -11,7 +11,8 @@ use gtk::glib;
 
 use crate::password_generator_popover::PasswordGeneratorPopover;
 use crate::provider::file_provider::KeyfileRow;
-use crate::safe::{Key, SafeSession};
+use crate::provider::rows::ProviderRows;
+use crate::safe::SafeSession;
 use crate::widgets::window::Window;
 
 mod imp {
@@ -43,7 +44,7 @@ mod imp {
 
         /// The new safe's file.
         pub path: RefCell<PathBuf>,
-        pub keyfile: std::cell::OnceCell<KeyfileRow>,
+        pub rows: std::cell::OnceCell<ProviderRows>,
         pub generator: PasswordGeneratorPopover,
     }
 
@@ -116,11 +117,10 @@ mod imp {
                     page.go_back();
                 }
             });
-            // TODO smart card and YubiKey rows.
-            let keyfile = KeyfileRow::for_creating();
-            self.provider_group.add(keyfile.widget());
-            self.keyfile
-                .set(keyfile)
+            let rows = ProviderRows::for_creating();
+            rows.add_to(&self.provider_group);
+            self.rows
+                .set(rows)
                 .unwrap_or_else(|_| unreachable!("constructed once"));
         }
     }
@@ -189,7 +189,11 @@ impl CreateDatabase {
 
 impl CreateDatabase {
     pub fn keyfile(&self) -> Option<KeyfileRow> {
-        self.imp().keyfile.get().cloned()
+        self.rows().map(|rows| rows.keyfile)
+    }
+
+    pub fn rows(&self) -> Option<ProviderRows> {
+        self.imp().rows.get().cloned()
     }
 
     /// Writes the new safe with what was entered.
@@ -203,26 +207,25 @@ impl CreateDatabase {
         let password = zeroize::Zeroizing::new(password.to_string());
         self.close_banner();
         imp.stack.set_sensitive(false);
-        let keyfile = self.keyfile();
+        let Some(rows) = self.rows() else {
+            return;
+        };
         let session = SafeSession::new(&self.path());
         let weak = self.downgrade();
         glib::spawn_future_local(async move {
             // A key file that is still being read must not be left out.
-            if let Some(keyfile) = &keyfile {
-                if !keyfile.settled().await {
+            let key = match rows.key(password).await {
+                Ok(key) => key,
+                Err(err) => {
+                    log::warn!("Could not put the key together: {err}");
                     if let Some(page) = weak.upgrade() {
                         page.imp().stack.set_sensitive(true);
-                        page.show_banner(&gettext("Could not load keyfile"));
+                        page.show_banner(&err.message());
                     }
                     return;
                 }
-            }
-            let result = session
-                .create(Key {
-                    password: Some(password),
-                    composition: keyfile.and_then(|keyfile| keyfile.key()),
-                })
-                .await;
+            };
+            let result = session.create(key).await;
             // The unlock page asks for the password again, as in Python.
             session.lock().await;
             let Some(page) = weak.upgrade() else {
@@ -234,17 +237,21 @@ impl CreateDatabase {
                 Some(Ok(())) => {
                     imp.password_row.set_text("");
                     imp.password_confirm_row.set_text("");
-                    if let Some(keyfile) = page.keyfile() {
-                        keyfile.clear();
+                    if let Some(rows) = page.rows() {
+                        rows.clear();
                     }
                     imp.stack.set_visible_child_name("safe-successfully-create");
                     imp.open_safe_button.grab_focus();
                 }
                 other => {
+                    let mut message = gettext("Unable to create database");
                     if let Some(Err(err)) = other {
                         log::error!("Could not create the safe: {err}");
+                        if matches!(err, crate::safe::NewSafeError::Token(_)) {
+                            message = gettext("Failed to generate composite key");
+                        }
                     }
-                    page.show_banner(&gettext("Unable to create database"));
+                    page.show_banner(&message);
                 }
             }
         });

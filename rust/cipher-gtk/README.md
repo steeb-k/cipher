@@ -4,21 +4,24 @@ Cipher's GTK application in Rust, on the existing templates (`data/gtk/*.ui`),
 which are loaded unmodified with gtk4-rs and libadwaita-rs.
 
 Safes are created, unlocked, browsed, edited, saved, locked and kept in step
-with changes made elsewhere through `cipher-core`. Hardware keys, the tray and
-the browser integration are not ported yet; see "Not ported".
+with changes made elsewhere through `cipher-core`, with key files, smart cards
+and YubiKeys, and they serve the browser extension. The tray, among others, is
+not ported yet; see "Not ported".
 
 ## Build, run, test
 
 ```sh
 cd rust
-cargo build -p cipher-gtk
+cargo build --workspace
 target/debug/cipher-gtk [--debug] [SAFE.kdbx...]
-cargo test -p cipher-gtk
+cargo test --workspace
 ```
 
 Building needs the GTK 4, libadwaita and GtkSourceView 5 development files,
 `glib-compile-resources`, `glib-compile-schemas`, `msgfmt` and `xmllint`. Tests
-also need `sway`, `dbus-run-session`, `python3` and the `en_US.UTF-8` locale.
+also need `sway`, `dbus-run-session`, `python3`, `openssl` and the `en_US.UTF-8`
+locale, and one of them Node and a checkout of Cipher Bridge beside this
+repository (or named by `CIPHER_BRIDGE_DIR`), without which it says "skipped".
 
 The build compiles the GSettings schema and the translations of `po/` into its
 output directory, and the binary uses them from there while they exist. Running
@@ -29,10 +32,12 @@ it in your session therefore reads and writes your real settings under
 | --- | --- |
 | `CIPHER_PROFILE=default` | The release ID and no devel style, as Meson's `profile`. The default here is development. |
 | `CIPHER_LOCALEDIR` | Where an installed build finds its translations. |
+| `PKCS11_LIB` | The smart card module, by default `/usr/lib/opensc-pkcs11.so`. The variable `CIPHER_PKCS11_LIB` overrides it at run time. |
 
 `cargo test` never touches the real desktop: `tests/shell.rs`,
-`tests/safes.rs` and `tests/losses.rs` re-run themselves under `tests/headless.sh`, a private sway and
-D-Bus session with a scratch home and in-memory settings. The same script runs
+`tests/safes.rs`, `tests/losses.rs`, `tests/providers.rs` and
+`tests/browser.rs` re-run themselves under `tests/headless.sh`, a private sway
+and D-Bus session with a scratch home and in-memory settings. The same script runs
 other things there:
 
 ```sh
@@ -44,6 +49,19 @@ conflicts, unwritable files and quitting. It takes a name filter. With
 `CIPHER_SHOTS=DIR` it saves pictures of the main pages (needs `grim`), and with
 `CIPHER_KEEP=DIR` some of the files it wrote, to check with another KeePass
 implementation.
+
+`tests/providers.rs` covers recovery copies at unlock and the hardware keys.
+The YubiKey is the simulated one of `src/provider/sim.rs`; the smart card is the
+PKCS#11 module in `../test-pkcs11`, with keys that `openssl` makes. In a test
+session USB is never looked at. The `softhsm` test runs the same flows with a
+real PKCS#11 module and says "skipped" unless `CIPHER_SOFTHSM` names
+`libsofthsm2.so` and `CIPHER_SOFTHSM_UTIL` its `softhsm2-util`; it makes a token
+of its own in the scratch directory. `tests/data/yubico_transcripts.json` is what
+`python-yubico` exchanges with a simulated key, written by the script beside it.
+
+`tests/browser.rs` covers the socket, the pairing question, the list of paired
+browsers, the registration (into scratch directories only) and the extension's
+own code talking to the application through `cipher-proxy`.
 
 `tests/losses.rs` tries to lose something: edits that meet a save, a lock, a
 merge, a quit or a panic, and keys that change in parts. Some of it needs a
@@ -112,22 +130,74 @@ or copy them.
 `UnlockedSafe` (`src/safe/mod.rs`) is what the window and the application ask of
 an unlocked safe.
 
+## Key providers
+
+`src/provider/` has one row type per provider and `ProviderRows`, the three of a
+page. `Key` keeps one part per provider, so that each can be kept, replaced or
+removed, and they are joined in the order of `composition-key.md`: key file,
+smart card signature, YubiKey response.
+
+A YubiKey is held as its serial number and slot, not as an answer: when the safe
+has another KDF seed (a copy, an outside change) it is asked again. A new seed
+that comes from outside is taken up when the user saves, since the key may want
+to be touched. Before a safe is first locked to a key, it is asked twice and the
+answers compared. That finds an unsteady key and not one that is steadily wrong:
+such a safe opens with this key and program, and not with a spare key.
+
+A smart card signs twice before it locks a safe, and is refused if two of its
+certificates have the chosen name. A module that does not answer is given up
+after 30 seconds; the thread it holds is lost until the application ends. It runs
+inside the application, so one that crashes takes the application with it. A PIN
+is given to the card once each time it is typed, and never an empty one.
+`src/provider/otp.rs` is the protocol of the OTP interface, tested against
+frames recorded from `python-yubico`; `usb.rs` carries it over `nusb`. **The USB
+part has never run against a device**: enumeration, claiming the interface
+(which detaches the keyboard driver for the moment), the two control transfers,
+handing the interface back, the product names, and the waiting for a touch.
+
+## Browser integration
+
+`src/browser/` surrounds `cipher_core::browser`:
+
+- `server.rs`: the socket, `BrowserServer` in the runtime directory, mode 0600
+  in a 0700 directory, clients of the same user only, one thread and one reading
+  thread per client.
+- `host.rs`: each request runs on the thread of the safe that is served
+  (`SafeHandle`): the unlocked one whose window was used last, as in Python and
+  KeePassXC. When that becomes another one, clients are told `database-unlocked`
+  so that they look again. A pairing belongs to the safe it was asked about,
+  whichever is served by the time of the answer. Nothing on the main loop is
+  borrowed. No lock is held while the user is asked, and the client is answered
+  meanwhile.
+- `service.rs`: the setting, the pairing question, the signals. If another
+  instance is listening, integration stays off until the setting is switched
+  again or the application restarted, with only a message in the log.
+- `native_host.rs`: the manifests. Development builds do not register, and
+  neither does a build without `cipher-proxy` beside it. A build that starts
+  with integration off leaves the manifests alone.
+
+At most 32 clients are served. There is no limit on how long one may be idle, so
+another program of the same user can take all the places and keep browsers out.
+
+The proxy is `../cipher-proxy`. A development build listens in
+`$XDG_RUNTIME_DIR/io.github.steeb_k.Cipher.Devel`; point the proxy there with
+`CIPHER_BROWSER_SOCKET`.
+
 ## Not ported
 
 | Python | Where |
 | --- | --- |
-| Smart card and YubiKey providers (the modules exist, their rows are not shown) | `provider/` |
 | Quick and fingerprint unlock | `unlock_database.rs` |
-| Tray, autostart | `application.rs` |
+| Tray, autostart, run in background | `application.rs` |
 | `sleep_lock.SleepLock` | `application.rs` |
-| Browser socket server, proxy, host registration, passkeys | `application.rs` |
-| Favicon downloads (the entry button and menu item are disabled) | `entry_page.rs` |
-| Online password breach check (says it is not available) | `database_settings_dialog.rs` |
+| Passkeys | |
+| Favicon downloads, also those a browser asks for | `entry_page.rs`, `browser/host.rs` |
+| Online password breach check | `database_settings_dialog.rs` |
 | Import, export, packaging | |
 
-The settings for the tray, autostart, browser and suspend lock can be toggled
-but have no effect yet. With run in background on, only starting Cipher again
-brings a hidden window back.
+`src/features.rs` lists the settings without their feature. Their switches are
+off and gray and say so, what is stored for them is neither changed nor acted
+on, and the buttons for downloading icons and checking for breaches are gray.
 
 ## Differences from Python
 
@@ -177,6 +247,25 @@ Deliberate, where Python is wrong:
   file name.
 - A safe that is locked while it holds changes that could not be written says
   so, and quitting asks first.
+
+- A safe whose file is missing or damaged can be opened from a recovery copy,
+  and copies that the password does not open can be merged with theirs. The copy
+  is written to the safe's file only when the user asks for it. A file that has
+  come back by then is merged with, and one that is another safe or has another
+  password is left alone.
+- Copies set aside by the Python application for another safe at the same path
+  are not merged.
+- The smart card certificate a safe was opened with is chosen again. Python
+  saves it and never reads it back.
+- A safe that uses a smart card or a YubiKey keeps it through a credential
+  change unless it is removed there.
+- A YubiKey is not needed to save.
+- A browser can be seen in the settings and revoked.
+- A pairing question closes when its browser goes away, and a pairing is
+  reported as made only once it is saved.
+- Switching integration off disconnects every browser.
+- The proxy ends when the application closes the connection. With Python's, the
+  extension shows the state from before a restart until it asks again.
 
 Accepted:
 

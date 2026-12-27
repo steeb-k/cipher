@@ -150,7 +150,25 @@ pub fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
+/// What is stored on how a safe was opened says where the parts of the key
+/// are, never what they are.
+fn check_remembered_providers() {
+    for (safe, config) in settings::get_last_used_key_provider() {
+        let config: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(config.as_str().expect("a string")).expect("JSON");
+        for (provider, value) in &config {
+            let mut keys: Vec<_> = value.as_object().expect("an object").keys().collect();
+            keys.sort();
+            assert!(
+                keys == ["url"] || keys == ["label"] || keys == ["serial", "slot"],
+                "{safe}: {provider} stores {keys:?}"
+            );
+        }
+    }
+}
+
 pub fn reset(app: &adw::Application) {
+    check_remembered_providers();
     for window in app.windows() {
         if let Some(window) = window.downcast_ref::<Window>() {
             if let Some(safe) = window.unlocked_safe() {
@@ -423,6 +441,6 @@ pub fn run<T>(future: impl std::future::Future<Output = T>) -> T {
 pub fn key(password: &str) -> Key {
     Key {
         password: Some(zeroize::Zeroizing::new(password.into())),
-        composition: None,
+        ..Default::default()
     }
 }

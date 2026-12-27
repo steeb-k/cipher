@@ -9,8 +9,12 @@ use cipher_core::{ChangeError, Kdf, OuterCipher, Strength, Uuid};
 use gettextrs::gettext;
 use gtk::glib;
 
-use crate::provider::file_provider::KeyfileRow;
-use crate::safe::KeyChange;
+use crate::config_manager;
+use crate::provider::file_provider::{KeyfileRow, CONFIG_NAME as FILE_CONFIG};
+use crate::provider::pkcs11_provider::CONFIG_NAME as CARD_CONFIG;
+use crate::provider::rows::ProviderRows;
+use crate::provider::yubikey_provider::CONFIG_NAME as TOKEN_CONFIG;
+use crate::safe::{CredentialsError, KeyChange};
 use crate::unlocked_database::UnlockedDatabase;
 
 mod imp {
@@ -73,12 +77,14 @@ mod imp {
         pub new_password_entry: TemplateChild<adw::PasswordEntryRow>,
 
         pub database: glib::WeakRef<UnlockedDatabase>,
-        pub keyfile: std::cell::OnceCell<KeyfileRow>,
+        pub rows: std::cell::OnceCell<ProviderRows>,
         /// Whether what is in the current password row is the password.
         pub current_matches: std::cell::Cell<bool>,
         pub applying: std::cell::Cell<bool>,
         /// Whether the safe has a password, once that is known.
         pub has_password: std::cell::Cell<Option<bool>>,
+        /// Whether the safe's key has a file, a smart card and a YubiKey part.
+        pub current_parts: std::cell::Cell<(bool, bool, bool)>,
     }
 
     #[glib::object_subclass]
@@ -146,26 +152,24 @@ mod imp {
 
         #[template_callback]
         fn on_hibp_refresh_clicked(_emitter: &gtk::Button, page: &super::DatabaseSettingsDialog) {
+            // The button is insensitive: the check is not ported.
             crate::record_call(page, "on_hibp_refresh_clicked");
-            let imp = page.imp();
-            imp.hibp_stack.set_visible(false);
-            let row = adw::ActionRow::builder()
-                .title("Checking for breaches is not available yet")
-                .build();
-            imp.hibp_group.add(&row);
         }
     }
 
     impl ObjectImpl for DatabaseSettingsDialog {
         fn constructed(&self) {
             self.parent_constructed();
-            // TODO smart card and YubiKey rows.
-            let keyfile = KeyfileRow::for_creating();
-            self.provider_group.add(keyfile.widget());
-            self.keyfile
-                .set(keyfile)
+            let rows = ProviderRows::for_creating();
+            rows.add_to(&self.provider_group);
+            self.rows
+                .set(rows)
                 .unwrap_or_else(|_| unreachable!("constructed once"));
             self.hibp_stack.set_visible_child_name("button");
+            self.hibp_refresh_button.set_widget_name("hibp-refresh");
+            self.hibp_refresh_button.set_sensitive(false);
+            self.hibp_group
+                .set_description(Some(&gettext("Checking for breaches is not available yet")));
         }
     }
     impl WidgetImpl for DatabaseSettingsDialog {}
@@ -213,7 +217,11 @@ impl DatabaseSettingsDialog {
     }
 
     pub fn keyfile(&self) -> Option<KeyfileRow> {
-        self.imp().keyfile.get().cloned()
+        self.rows().map(|rows| rows.keyfile)
+    }
+
+    pub fn rows(&self) -> Option<ProviderRows> {
+        self.imp().rows.get().cloned()
     }
 
     fn fill(&self, database: &UnlockedDatabase) {
@@ -278,9 +286,13 @@ impl DatabaseSettingsDialog {
                 return;
             };
             let imp = dialog.imp();
-            if let Some(keyfile) = dialog.keyfile() {
-                keyfile.set_current(details.has_key);
+            if let Some(rows) = dialog.rows() {
+                rows.keyfile.set_current(details.has_file);
+                rows.card.set_current(details.has_card);
+                rows.token.set_current(details.has_token);
             }
+            imp.current_parts
+                .set((details.has_file, details.has_card, details.has_token));
             imp.has_password.set(Some(details.has_password));
             // An empty row can be right, too.
             dialog.check_current();
@@ -425,29 +437,33 @@ impl DatabaseSettingsDialog {
 
     async fn change_credentials(&self) {
         let imp = self.imp();
-        let Some(keyfile) = self.keyfile() else {
+        let Some(rows) = self.rows() else {
             return;
         };
-        if !keyfile.settled().await {
-            self.could_not_apply();
-            return;
-        }
         let new = zeroize::Zeroizing::new(imp.new_password_entry.text().to_string());
         if new.as_str() != imp.confirm_password_entry.text().as_str() {
             return;
         }
-        let composition = keyfile.change();
-        let keeps_a_key = match &composition {
-            KeyChange::Set(bytes) => !bytes.is_empty(),
-            KeyChange::Keep => keyfile.has_current(),
-            KeyChange::Remove => false,
+        let mut changes = match rows.changes().await {
+            Ok(changes) => changes,
+            Err(err) => {
+                log::warn!("Could not put the key together: {err}");
+                self.add_toast(adw::Toast::new(&err.message()));
+                return;
+            }
         };
+        let (has_file, has_card, has_token) = imp.current_parts.get();
+        let keeps_a_key = changes.file.leaves(has_file)
+            || changes.card.leaves(has_card)
+            || changes.token.leaves(has_token);
+        let parts_change =
+            !(changes.file.is_keep() && changes.card.is_keep() && changes.token.is_keep());
         let has_password = imp.has_password.get() == Some(true);
         let password = if !new.is_empty() {
             KeyChange::Set(new)
         } else if has_password && keeps_a_key {
             // Left empty by oversight, or to go without a password?
-            match self.ask_about_password(!composition.is_keep()).await {
+            match self.ask_about_password(parts_change).await {
                 Some(change) => change,
                 None => return,
             }
@@ -455,7 +471,7 @@ impl DatabaseSettingsDialog {
             KeyChange::Keep
         };
         // Nothing to do, or nothing would be left to protect the safe.
-        if password.is_keep() && (composition.is_keep() || !(has_password || keeps_a_key)) {
+        if password.is_keep() && (!parts_change || !(has_password || keeps_a_key)) {
             imp.new_password_entry.add_css_class("error");
             imp.confirm_password_entry.add_css_class("error");
             self.could_not_apply();
@@ -466,15 +482,19 @@ impl DatabaseSettingsDialog {
             return;
         };
         imp.auth_apply_button.set_child(Some(&adw::Spinner::new()));
-        let result = database
-            .session()
-            .change_credentials(password, composition)
-            .await;
+        changes.password = password;
+        let remembered = (
+            changes.file.clone(),
+            changes.card.clone(),
+            changes.token.clone(),
+        );
+        let result = database.session().change_credentials(changes).await;
         imp.auth_apply_button.set_child(gtk::Widget::NONE);
         imp.auth_apply_button.set_label(&gettext("_Apply Changes"));
         imp.auth_apply_button.set_use_underline(true);
         match result {
-            Some(Ok(()) | Err(ChangeError::ChangedButUnsaved(_))) => {
+            Some(Ok(()) | Err(CredentialsError::Change(ChangeError::ChangedButUnsaved(_)))) => {
+                remember_changes(&database.session().path(), &rows, remembered);
                 self.add_toast(adw::Toast::new(&gettext("Changes Applied")));
                 imp.current_password_entry.set_text("");
                 imp.new_password_entry.set_text("");
@@ -499,7 +519,7 @@ impl DatabaseSettingsDialog {
         let question = adw::AlertDialog::new(
             Some(&gettext("Remove the Password?")),
             Some(&gettext(
-                "No new password was entered. Without a password, anyone who has the keyfile can open this safe.",
+                "No new password was entered. Without a password, anyone who has the keyfile or hardware key can open this safe.",
             )),
         );
         question.add_response("cancel", &gettext("_Cancel"));
@@ -516,6 +536,59 @@ impl DatabaseSettingsDialog {
             _ => None,
         }
     }
+}
+
+/// The key file, smart card and YubiKey changes.
+type PartChanges = (
+    KeyChange<zeroize::Zeroizing<Vec<u8>>>,
+    KeyChange<zeroize::Zeroizing<Vec<u8>>>,
+    KeyChange<std::sync::Arc<crate::provider::key::TokenKey>>,
+);
+
+/// The saved provider configuration follows the change, so that the next
+/// unlock does not offer what the safe no longer takes.
+fn remember_changes(path: &Path, rows: &ProviderRows, changes: PartChanges) {
+    let uri = gtk::gio::prelude::FileExt::uri(&gtk::gio::File::for_path(path)).to_string();
+    let mut providers = config_manager::get_last_used_key_provider();
+    let mut config: serde_json::Map<String, serde_json::Value> = providers
+        .get(&uri)
+        .and_then(|value| serde_json::from_str(value.as_str()?).ok())
+        .unwrap_or_default();
+    let chosen = rows.configuration(true);
+    let (file, card, token) = changes;
+    for (name, kept, removed) in [
+        (
+            FILE_CONFIG,
+            file.is_keep(),
+            matches!(file, KeyChange::Remove),
+        ),
+        (
+            CARD_CONFIG,
+            card.is_keep(),
+            matches!(card, KeyChange::Remove),
+        ),
+        (
+            TOKEN_CONFIG,
+            token.is_keep(),
+            matches!(token, KeyChange::Remove),
+        ),
+    ] {
+        if kept {
+            continue;
+        }
+        config.remove(name);
+        if !removed {
+            if let Some(new) = chosen.get(name) {
+                config.insert(name.into(), new.clone());
+            }
+        }
+    }
+    if config.is_empty() || !config_manager::get_remember_composite_key() {
+        providers.remove(&uri);
+    } else {
+        providers.insert(uri, serde_json::Value::Object(config).to_string().into());
+    }
+    config_manager::set_last_used_key_provider(&providers);
 }
 
 fn weak_row(snapshot: &crate::safe::Snapshot, id: Uuid, strength: Strength) -> adw::ActionRow {
