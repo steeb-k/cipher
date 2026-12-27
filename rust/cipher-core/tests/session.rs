@@ -497,6 +497,59 @@ fn another_file_can_be_merged_in() {
     assert_eq!(titles(&on_disk(&path)), ["a", "phone"]);
 }
 
+/// The Python application copies one stock file for every safe it makes, so
+/// two of its safes have the same root group (issue #20).
+#[test]
+fn another_safe_is_told_from_a_copy() {
+    let dir = Directory::new("whichsafe");
+    let stock = dir.path("stock.kdbx");
+    create(&stock, &[]);
+    let copy_of = |from: &std::path::Path, name: &str| {
+        let path = dir.path(name);
+        std::fs::copy(from, &path).unwrap();
+        path
+    };
+    let (path, second) = (copy_of(&stock, "one.kdbx"), copy_of(&stock, "two.kdbx"));
+    add_elsewhere(&path, "mine");
+    let copy = copy_of(&path, "copy.kdbx");
+    let mut s = session(&path);
+    let mut is_copy = |path: &std::path::Path| {
+        let bytes = std::fs::read(path).unwrap();
+        s.is_copy_of_this(&bytes, &credentials()).unwrap().unwrap()
+    };
+    // Nothing is in it that could tell, and nothing that could do harm.
+    assert!(is_copy(&second));
+    add_elsewhere(&second, "someone else's");
+    assert!(!is_copy(&second));
+
+    assert!(is_copy(&copy));
+    add_elsewhere(&copy, "on the phone");
+    assert!(is_copy(&copy));
+    // What was in both is gone from one of them, and on record.
+    let mut elsewhere = session(&copy);
+    elsewhere.edit(|safe| {
+        let gone: Vec<_> = safe
+            .entries()
+            .filter(|entry| entry.title().as_deref().map(String::as_str) == Some("mine"))
+            .filter_map(|entry| entry.uuid())
+            .collect();
+        for id in gone {
+            safe.delete(id).unwrap();
+        }
+    });
+    save_ok(&mut elsewhere);
+    assert!(is_copy(&copy));
+
+    // A root group of its own.
+    let third = dir.path("three.kdbx");
+    create(&third, &["elsewhere"]);
+    assert!(!is_copy(&third));
+    // Also when it holds nothing yet.
+    let empty = dir.path("empty.kdbx");
+    create(&empty, &[]);
+    assert!(!is_copy(&empty));
+}
+
 #[test]
 fn credentials_are_changed_with_what_is_pending() {
     let dir = Directory::new("change");

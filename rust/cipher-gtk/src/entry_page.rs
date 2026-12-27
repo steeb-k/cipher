@@ -57,6 +57,8 @@ mod imp {
         pub icon_entry_box: TemplateChild<gtk::FlowBox>,
         #[template_child]
         pub download_icon_button: TemplateChild<gtk::Button>,
+        /// An icon is being fetched.
+        pub downloading: std::cell::Cell<bool>,
         #[template_child]
         pub _tags_group: TemplateChild<adw::PreferencesGroup>,
         #[template_child]
@@ -299,10 +301,7 @@ impl EntryPage {
         imp.show_all_preferences_group.set_visible(hidden);
 
         self.action_set_enabled("entry.password_history", item.history > 0);
-        // TODO favicons: needs an HTTP client.
-        self.action_set_enabled("entry.download_icon", false);
-        imp.download_icon_button
-            .set_tooltip_text(Some(&gettext("Downloading icons is not available yet")));
+        self.update_download_action(&item.url);
     }
 
     /// Sends what is typed from now on.
@@ -321,6 +320,9 @@ impl EntryPage {
         });
         let weak = self.downgrade();
         imp.url_entry_row.connect_changed(move |row| {
+            if let Some(page) = weak.upgrade() {
+                page.update_download_action(&row.text());
+            }
             if let Some((database, id)) = weak.upgrade().and_then(|page| page.context()) {
                 let text = row.text().to_string();
                 database.apply(move |safe| safe.set_url(id, &text));
@@ -440,6 +442,77 @@ impl EntryPage {
                 false
             }
         }
+    }
+
+    fn update_download_action(&self, url: &str) {
+        let enabled = !self.imp().downloading.get() && cipher_core::site_page(url).is_some();
+        self.action_set_enabled("entry.download_icon", enabled);
+    }
+
+    /// One click means one fetch.
+    fn download_icon(&self) {
+        let Some((database, id)) = self.context() else {
+            return;
+        };
+        database.start_lock_timer();
+        let url = self.imp().url_entry_row.text().to_string();
+        let Some(host) = cipher_core::icon_name(&url) else {
+            return;
+        };
+        if self.imp().downloading.replace(true) {
+            return;
+        }
+        self.update_download_action(&url);
+        let fetched = crate::favicons::fetch(url.clone());
+        let weak = self.downgrade();
+        let weak_database = database.downgrade();
+        glib::spawn_future_local(async move {
+            let icon = fetched.await.ok().flatten();
+            if let Some(page) = weak.upgrade() {
+                page.imp().downloading.set(false);
+                page.update_download_action(&page.imp().url_entry_row.text());
+            }
+            // Nothing is written to a safe that was locked meanwhile.
+            let Some(database) = weak_database.upgrade().filter(|d| d.is_live()) else {
+                return;
+            };
+            let Some(icon) = icon else {
+                database.toast(&gettext("No icon found for {host}").replace("{host}", &host));
+                return;
+            };
+            let set = database.edit(move |safe| {
+                // Not if the address was changed to another site meanwhile.
+                let wanted = safe.entry(id).is_some_and(|entry| {
+                    crate::favicons::still_wanted(entry.url().as_deref().map(String::as_str), &url)
+                });
+                if wanted {
+                    safe.set_custom_icon(id, &icon, Some(&host))?;
+                }
+                Ok(())
+            });
+            if set.await.is_some() {
+                if let Some(page) = database.entry_page().filter(|p| p.id() == Some(id)) {
+                    page.refill_icons();
+                }
+            }
+        });
+    }
+
+    /// Show the entry's icon as it is now.
+    pub(crate) fn refill_icons(&self) {
+        let Some((database, id)) = self.context() else {
+            return;
+        };
+        let snapshot = database.snapshot();
+        let Some(item) = snapshot.get(id) else {
+            return;
+        };
+        let icons = &self.imp().icon_entry_box;
+        icons.unselect_all();
+        while let Some(child) = icons.child_at_index(0) {
+            icons.remove(&child);
+        }
+        self.fill_icons(item);
     }
 
     fn fill_icons(&self, item: &Item) {
@@ -903,7 +976,7 @@ impl EntryPage {
                     .present(Some(self));
             }
             "entry.save_in_history" => self.save_in_history(),
-            // TODO favicons: needs an HTTP client.
+            "entry.download_icon" => self.download_icon(),
             _ => log::info!("{name} is not available yet"),
         }
     }

@@ -167,4 +167,8 @@ wildcards and quoted exact addresses in further URLs are not read.
 - The group tree is listed to a depth of 60, and a path of more than 32 new
   levels is refused.
 - At most 32 key exchanges are remembered on one connection.
+- The application's socket server serves 32 clients and drops one that has not
+  completed a key exchange within 60 seconds of connecting, so that idle
+  connections cannot keep browsers out. `Connection::has_exchanged_keys` says
+  which is which.
 - The handshake has the fields named above.

@@ -646,6 +646,12 @@ impl Connection {
         }
     }
 
+    /// Whether this client has ever exchanged keys, which every request that
+    /// does anything needs.
+    pub fn has_exchanged_keys(&self) -> bool {
+        !self.clients.is_empty()
+    }
+
     /// The message for a signal; `None` once integration is off.
     pub fn signal(&self, signal: &Signal) -> Option<Vec<u8>> {
         let value = match signal {

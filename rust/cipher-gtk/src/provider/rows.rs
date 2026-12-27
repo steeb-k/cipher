@@ -130,12 +130,22 @@ impl ProviderRows {
         }
         let card = self.card.signature().await?;
         self.token.settled().await;
+        // It may have been plugged in since the page appeared.
+        if self.token.missing() {
+            self.token.refresh(false);
+            self.token.settled().await;
+        }
         Ok(Key {
             password: Some(password),
             file: self.keyfile.key(),
             card,
             token: self.token.token(),
         })
+    }
+
+    /// The YubiKey that opened the safe last is not connected.
+    pub fn token_missing(&self) -> bool {
+        self.token.missing()
     }
 
     /// What the rows ask for in the safe settings, with the password left as

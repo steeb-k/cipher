@@ -2,6 +2,9 @@
 //! What the tests that drive the application with real safes have in common.
 #![allow(dead_code)]
 
+pub mod fakes;
+pub mod server;
+
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};

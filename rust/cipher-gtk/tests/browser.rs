@@ -39,6 +39,8 @@ const TESTS: &[Test] = &[
     ),
     ("too_many_and_too_slow_clients", many_clients),
     ("pairing_and_requests", pairing_and_requests),
+    ("clients_that_never_send_keys_are_dropped", idle_clients),
+    ("the_icon_of_a_saved_login", saved_login_icon),
     ("a_question_ends_with_its_browser", question_and_disconnect),
     ("a_pairing_that_is_not_saved_is_refused", pairing_not_saved),
     ("switching_off_cuts_everyone", switching_off),
@@ -627,6 +629,87 @@ fn pairing_and_requests(app: &adw::Application) {
     assert!(browser.logins(&id).is_ok());
 }
 
+fn idle_clients(app: &adw::Application) {
+    server::set_key_exchange_limit(Some(Duration::from_secs(1)));
+    let path = a_safe("idle");
+    switch_on();
+    let (window, _database) = open(app, &path);
+    let mut keyed = Browser::with_keys();
+    let mut silent: Vec<Browser> = (0..30).map(|_| Browser::connect()).collect();
+    let mut trickle = Browser::connect();
+    trickle.stream.write_all(br#"{"action": "chan"#).unwrap();
+    for client in &mut silent {
+        client.wait_closed();
+    }
+    trickle.wait_closed();
+    // Room for a real one, and the one with keys stayed, however quiet.
+    Browser::with_keys();
+    spin(1500);
+    assert!(keyed.request("get-databasehash", json!({})).is_ok());
+    // The user may take as long as they like to answer.
+    let nonce = keyed.ask_to_pair();
+    question(&window);
+    spin(2500);
+    respond(&window, "allow");
+    keyed.finish("associate", nonce).expect("paired");
+    // Saying things is not exchanging keys.
+    let mut chatty = Browser::connect();
+    let start = Instant::now();
+    wait_until("the end of the chatty one", || {
+        let _ = chatty
+            .stream
+            .write_all(br#"{"action": "get-databasehash"}"#);
+        chatty.read();
+        spin(100);
+        chatty.closed
+    });
+    assert!(start.elapsed() < Duration::from_secs(10));
+    server::set_key_exchange_limit(None);
+}
+
+fn saved_login_icon(app: &adw::Application) {
+    let site = common::server::Server::start(common::server::site);
+    let path = a_safe("icon");
+    switch_on();
+    let (window, database) = open(app, &path);
+    let mut browser = Browser::with_keys();
+    let id = browser.pair(&window);
+    let mut save = |login: &str, url: &str, icon: &str| {
+        browser
+            .request(
+                "set-login",
+                json!({"id": id, "login": login, "password": "pw", "url": url,
+                       "submitUrl": url, "downloadFavicon": icon}),
+            )
+            .expect("saved");
+    };
+    let icons = || {
+        read_file(&path, |safe| {
+            safe.entries()
+                .filter(|entry| entry.custom_icon().is_some())
+                .count()
+        })
+    };
+    // Not asked for, not fetched.
+    save("carol", &site.url("/c"), "false");
+    spin(800);
+    assert!(site.paths().is_empty());
+    save("dave", &site.url("/d"), "true");
+    wait_until("the icon in the file", || icons() == 1);
+    assert_eq!(site.paths(), ["/", "/moved", "/icon.png"]);
+    settle(&database);
+    wait_until("the icon in the view", || {
+        database
+            .snapshot()
+            .entries()
+            .any(|item| item.custom_icon.is_some())
+    });
+    // A site that is not there changes nothing.
+    save("erin", "http://127.0.0.1:1/", "true");
+    spin(1000);
+    assert_eq!(icons(), 1);
+}
+
 fn question_and_disconnect(app: &adw::Application) {
     let path = a_safe("gone");
     switch_on();
@@ -792,7 +875,7 @@ fn refused_to_write(app: &adw::Application) {
 }
 
 /// The socket of an instance that is running stays with it.
-fn second_instance(_app: &adw::Application) {
+fn second_instance(app: &adw::Application) {
     let socket = service::socket_path();
     let directory = socket.parent().unwrap();
     std::fs::create_dir_all(directory).unwrap();
@@ -803,6 +886,21 @@ fn second_instance(_app: &adw::Application) {
     settings::set_browser_integration(true);
     spin(200);
     assert!(!service::is_running());
+    // The switch does not claim otherwise, and says why.
+    let window = open_window(app);
+    activate(&window, "win.settings");
+    let dialog: SettingsDialog = dialog(&window);
+    spin(300);
+    let switch = all::<adw::SwitchRow>(&dialog)
+        .into_iter()
+        .find(|row| row.action_name().as_deref() == Some("settings.browser-integration"))
+        .expect("the switch");
+    assert!(!switch.is_active());
+    assert_eq!(
+        switch.subtitle().as_deref(),
+        Some("Another instance of Cipher is already serving browsers")
+    );
+    dialog.force_close();
     settings::set_browser_integration(false);
     assert!(UnixStream::connect(&socket).is_ok());
     // Once that one has crashed, its socket is no obstacle.

@@ -120,7 +120,8 @@ impl BreachHash {
             // A count of zero is padding.
             let count: u64 = count.parse().map_err(|_| BadRange)?;
             if other.eq_ignore_ascii_case(suffix) {
-                found = count;
+                // No line takes back what another one says.
+                found = count.max(found);
             }
         }
         Ok(found)

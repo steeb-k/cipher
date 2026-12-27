@@ -506,6 +506,10 @@ impl UnlockedDatabase {
     }
 
     pub fn merge_file(&self, source: std::path::PathBuf) {
+        self.merge_file_from(source, false);
+    }
+
+    fn merge_file_from(&self, source: std::path::PathBuf, other_safe: bool) {
         if !self.is_live() {
             return;
         }
@@ -513,14 +517,15 @@ impl UnlockedDatabase {
             self.toast(&gettext("That is the safe that is open"));
             return;
         }
-        let merged = self.session().merge_file(source);
+        let merged = self.session().merge_file(source.clone(), other_safe);
         let weak = self.downgrade();
         self.spawn(async move {
             let (Some(result), Some(page)) = (merged.await, weak.upgrade()) else {
                 return;
             };
             match result {
-                Ok(_) => {
+                Ok(None) => page.ask_to_merge_another_safe(source),
+                Ok(Some(_)) => {
                     page.toast(&gettext("File merged into the safe"));
                     page.synchronize(false, None, None);
                 }
@@ -534,6 +539,40 @@ impl UnlockedDatabase {
             }
         });
     }
+
+    /// Python merges another safe in without a word.
+    fn ask_to_merge_another_safe(&self, source: std::path::PathBuf) {
+        let Some(window) = self.window() else {
+            return;
+        };
+        let name = source
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let dialog = adw::AlertDialog::new(
+            Some(&gettext("Merge a Different Safe?")),
+            Some(
+                &gettext(
+                    "{name} is not a copy of this safe. Merging adds everything in it to this safe.",
+                )
+                .replace("{name}", &name),
+            ),
+        );
+        dialog.set_widget_name(OTHER_SAFE_DIALOG);
+        dialog.add_response("cancel", &gettext("_Cancel"));
+        dialog.add_response("merge", &gettext("_Merge"));
+        dialog.set_response_appearance("merge", adw::ResponseAppearance::Destructive);
+        dialog.set_default_response(Some("cancel"));
+        dialog.set_close_response("cancel");
+        let weak = self.downgrade();
+        dialog.connect_response(Some("merge"), move |_, _| {
+            if let Some(page) = weak.upgrade() {
+                page.merge_file_from(source.clone(), true);
+            }
+        });
+        dialog.present(Some(&window));
+    }
 }
 
+pub const OTHER_SAFE_DIALOG: &str = "merge-another-safe";
 const UNSAVED_DIALOG: &str = "unsaved-changes";

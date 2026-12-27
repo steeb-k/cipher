@@ -188,6 +188,10 @@ when nothing is dirty.
   If that copy cannot be written, nothing is discarded.
 - `export`: the safe as bytes, to save a copy elsewhere.
 - `merge_from`: take in another copy, such as a "conflicted copy".
+  `is_copy_of_this` says beforehand whether it is one: the root group is the
+  same and, since the safes that the Python application makes all share one
+  (issue #20), so is some entry, group or deletion, or one side has none.
+  Recovery copies and changes to the file itself go by the root group alone.
 
 ## Recovery copies at unlock
 

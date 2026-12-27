@@ -17,7 +17,7 @@ pub use crate::provider::key::Key;
 pub use session::{
     cache_dir, data_dir, legacy_recovery_path, BoxedProblem, CopyInfo, CredentialsError, KeyChange,
     KeyChanges, NewSafeError, SafeDetails, SafeHandle, SafeSession, SyncOutcome, UnlockError,
-    UnlockInfo,
+    UnlockInfo, FINGERPRINT_TRIES,
 };
 pub use snapshot::{Attribute, Changes, EntryDetail, Item, Snapshot, Version};
 pub(crate) use worker::Worker;

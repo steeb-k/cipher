@@ -11,10 +11,11 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cipher_core::browser::{
     Config, Connection, Handled, Integration, PairingRequest, PendingPairing, Signal, SocketFramer,
@@ -27,6 +28,23 @@ pub const SOCKET_NAME: &str = "BrowserServer";
 /// A client that does not take its replies for this long is dropped.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CONNECTIONS: usize = 32;
+/// A client that has not exchanged keys by then is dropped, so that idle ones
+/// cannot keep the browsers out.
+const KEY_EXCHANGE_LIMIT: Duration = Duration::from_secs(60);
+static EXCHANGE_LIMIT_MS: AtomicU64 = AtomicU64::new(0);
+
+/// For tests, which do not wait a minute. Holds for connections made afterward.
+pub fn set_key_exchange_limit(limit: Option<Duration>) {
+    let ms = limit.map_or(0, |limit| limit.as_millis() as u64);
+    EXCHANGE_LIMIT_MS.store(ms, Ordering::SeqCst);
+}
+
+fn key_exchange_limit() -> Duration {
+    match EXCHANGE_LIMIT_MS.load(Ordering::SeqCst) {
+        0 => KEY_EXCHANGE_LIMIT,
+        ms => Duration::from_millis(ms),
+    }
+}
 /// Chunks read from a client and not yet handled.
 const READ_AHEAD: usize = 4;
 
@@ -321,7 +339,21 @@ impl Client {
         }
 
         let mut framer = SocketFramer::default();
-        'serve: for event in received {
+        let deadline = Instant::now() + key_exchange_limit();
+        'serve: loop {
+            let event = if lock(&self.connection).has_exchanged_keys() {
+                received.recv().ok()
+            } else {
+                // Also for one that keeps talking without ever doing so.
+                match deadline.checked_duration_since(Instant::now()) {
+                    Some(left) => received.recv_timeout(left).ok(),
+                    None => None,
+                }
+            };
+            let Some(event) = event else {
+                log::debug!("Dropping a browser connection that exchanged no keys");
+                break;
+            };
             match event {
                 Event::Data(bytes) => {
                     let _ = handled.recv();

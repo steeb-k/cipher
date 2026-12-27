@@ -31,6 +31,11 @@ nusb = "0.2.10"
 sha1 = "0.11"
 hmac = "0.13"
 thiserror = "2"
+# Favicons and the breach check. Blocking, without cookies or a runtime; the
+# system's certificates are trusted, as curl and Python's requests do. Without
+# `socks-proxy` a SOCKS proxy of the environment would be passed by.
+ureq = { version = "3", default-features = false, features = ["platform-verifier", "rustls", "socks-proxy"] }
+url = "2"
 
 [build-dependencies]
 glib-build-tools = "0.22"
@@ -64,4 +69,12 @@ harness = false
 
 [[test]]
 name = "losses"
+harness = false
+
+[[test]]
+name = "desktop"
+harness = false
+
+[[test]]
+name = "network"
 harness = false

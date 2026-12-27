@@ -353,12 +353,29 @@ fn yubikey(app: &adw::Application) {
     lock(&window);
     key.set_connected(false);
     try_password(&window, PASSWORD);
-    wait_until("the refusal", || {
-        toasted(&window, "Failed to generate composite key")
-    });
+    wait_until("the refusal", || toasted(&window, MISSING_KEY));
     assert_eq!(window.view(), View::UnlockDatabase);
     key.set_connected(true);
+
+    // Not there when the page appears: the remembered key is missed by name,
+    // the password is not called wrong.
+    unlock(&window, PASSWORD);
+    lock(&window);
+    key.set_connected(false);
+    let other = open_window(app);
+    window.close();
+    spin(300);
+    other.start_database_opening_routine(&path);
+    spin(500);
+    try_password(&other, PASSWORD);
+    wait_until("the refusal", || toasted(&other, MISSING_KEY));
+    assert!(!toasted(&other, "Failed to unlock Safe"));
+    // Plugged in afterward, it is found without pressing refresh.
+    key.set_connected(true);
+    unlock(&other, PASSWORD);
 }
+
+const MISSING_KEY: &str = "The YubiKey used for this safe is not connected";
 
 fn yubikey_faults(app: &adw::Application) {
     settings::set_save_automatically(true);

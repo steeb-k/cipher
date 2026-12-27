@@ -17,7 +17,8 @@ use adw::prelude::*;
 use cipher_core::{Credentials, KeySource};
 use cipher_gtk::config_manager as settings;
 use cipher_gtk::safe::{Changes, SafeSession};
-use cipher_gtk::widgets::window::View;
+use cipher_gtk::unlocked_database::OTHER_SAFE_DIALOG;
+use cipher_gtk::widgets::window::{View, Window};
 use common::*;
 use gtk::{gio, glib};
 
@@ -40,7 +41,6 @@ const TESTS: &[Test] = &[
     ("key_file", key_file),
     ("counter_based_and_broken_otp", odd_one_time_passwords),
     ("dialogs", dialogs),
-    ("what_is_not_ported_is_gray", not_ported),
     ("merge_and_copy", merge_and_copy),
     ("the_session_without_widgets", session_without_widgets),
     ("quit_asks_when_not_saving_by_itself", quit_asks),
@@ -983,21 +983,33 @@ fn merge_and_copy(app: &adw::Application) {
     wait_until("the refusal", || {
         toasted(&window, "The file does not open with this safe's password")
     });
-}
 
-fn not_ported(app: &adw::Application) {
-    let path = safe_in("gray", one_entry);
-    let (window, database) = open(app, &path);
-    let page = open_page(&database, item(&database, "Mail").id);
-    let download = button_tip(&page, "Downloading icons is not available yet");
-    assert!(!download.is_sensitive());
-    let dialog = settings_of(&window);
-    spin(300);
-    let breaches = all::<gtk::Button>(&dialog)
-        .into_iter()
-        .find(|button| button.widget_name() == "hibp-refresh")
-        .expect("no button");
-    assert!(!breaches.is_sensitive());
+    // Another safe that happens to have the same password: asked first.
+    let other = scratch("another safe.kdbx");
+    make_safe(&other, PASSWORD, |safe, root| {
+        safe.add_entry(root, "From elsewhere", "", "").unwrap();
+    });
+    let asked = |window: &Window| {
+        wait_until("the question", || {
+            window
+                .visible_dialog()
+                .is_some_and(|dialog| dialog.widget_name() == OTHER_SAFE_DIALOG)
+        });
+    };
+    database.merge_file(other.clone());
+    asked(&window);
+    respond(&window, "cancel");
+    settle(&database);
+    assert!(!has_item(&database, "From elsewhere"));
+    database.merge_file(other);
+    asked(&window);
+    respond(&window, "merge");
+    wait_until("the merge", || has_item(&database, "From elsewhere"));
+    wait_until("the save", || !database.session().is_dirty());
+    assert_eq!(
+        entry_titles(&path),
+        ["Added to the copy", "From elsewhere", "Mail"]
+    );
 }
 
 // The wrapper around the session, by itself.

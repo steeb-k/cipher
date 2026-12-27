@@ -91,6 +91,28 @@ fn main() {
         icon.display(),
         symbolic.display()
     );
+    // The tray's, which it draws itself for hosts that cannot find them.
+    let mut tray = String::new();
+    for color in [
+        "blue",
+        "brown",
+        "green",
+        "locked",
+        "monochrome",
+        "orange",
+        "pink",
+        "purple",
+        "red",
+        "yellow",
+    ] {
+        let file = icons.join(format!("scalable/apps/cipher-tray-{color}.svg"));
+        println!("cargo:rerun-if-changed={}", file.display());
+        tray.push_str(&format!(
+            "\n    <file alias=\"icons/scalable/apps/{app_id}-tray-{color}.svg\">{}</file>",
+            file.display()
+        ));
+    }
+    let entry = entry.replace("\n  </gresource>", &format!("{tray}\n  </gresource>"));
     let text = fs::read_to_string(&manifest).expect("cannot read the manifest back");
     fs::write(&manifest, text.replace("  </gresource>", &entry)).expect("cannot add the icon");
 

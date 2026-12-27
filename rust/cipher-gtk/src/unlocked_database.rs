@@ -6,14 +6,19 @@
 mod selection;
 mod sync;
 
+pub use sync::OTHER_SAFE_DIALOG;
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use adw::prelude::*;
 use adw::subclass::prelude::*;
 use cipher_core::{Error, ExitOutcome, Safe, Uuid};
+use futures_util::StreamExt;
 use gettextrs::{gettext, ngettext};
 use gtk::{gdk, gio, glib};
 
@@ -42,6 +47,8 @@ struct AttributeUndoData {
 
 mod imp {
     use std::cell::{Cell, OnceCell, RefCell};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
 
     use super::*;
 
@@ -112,6 +119,8 @@ mod imp {
 
         pub sync: sync::State,
         pub lock_timer: RefCell<Option<glib::SourceId>>,
+        /// Set while website icons are fetched; true stops it.
+        pub icon_download: RefCell<Option<Arc<AtomicBool>>>,
         /// Set when this view is finished with: locked, or replaced.
         pub closed: Cell<bool>,
         pub handlers: RefCell<Vec<(glib::Object, glib::SignalHandlerId)>>,
@@ -1019,7 +1028,7 @@ impl UnlockedDatabase {
         imp.lock_timer.replace(Some(id));
     }
 
-    fn lock_for_inactivity(&self) {
+    pub(crate) fn lock_for_inactivity(&self) {
         let window = self.window();
         self.lock_safe();
         if let Some(window) = window {
@@ -1098,6 +1107,110 @@ impl UnlockedDatabase {
         });
     }
 
+    /// `download_website_icons`: an icon for every entry that has a URL and
+    /// none of its own. Entries in the recycle bin are left out, so that their
+    /// sites are not asked; Python asks them too.
+    pub fn download_website_icons(&self) {
+        let imp = self.imp();
+        if imp.icon_download.borrow().is_some() {
+            self.toast(&gettext("Website icons are already being downloaded"));
+            return;
+        }
+        let snapshot = self.snapshot();
+        let jobs: Vec<(Uuid, String)> = snapshot
+            .entries()
+            .filter(|item| !item.url.is_empty() && item.custom_icon.is_none())
+            .filter(|item| {
+                snapshot
+                    .recycle_bin
+                    .is_none_or(|bin| !snapshot.is_inside(item.id, bin))
+            })
+            .map(|item| (item.id, item.url.clone()))
+            .collect();
+        if jobs.is_empty() {
+            self.toast(&gettext("Every entry with a URL already has an icon"));
+            return;
+        }
+        let count = jobs.len() as u32;
+        self.toast(
+            &ngettext(
+                "Downloading the icon for {count} entry…",
+                "Downloading icons for {count} entries…",
+                count,
+            )
+            .replace("{count}", &count.to_string()),
+        );
+        let cancel = Arc::new(AtomicBool::new(false));
+        imp.icon_download.replace(Some(cancel.clone()));
+        let mut results = crate::favicons::fetch_all(jobs, cancel);
+        let weak = self.downgrade();
+        glib::spawn_future_local(async move {
+            let (mut found, mut missing) = (0u32, 0u32);
+            while let Some(site) = results.next().await {
+                let Some(page) = weak.upgrade().filter(UnlockedDatabase::is_live) else {
+                    return;
+                };
+                let entries = site.entries.len() as u32;
+                let Some(icon) = site.icon else {
+                    missing += entries;
+                    continue;
+                };
+                found += entries;
+                let (ids, fetched) = (site.entries, site.url);
+                let name = cipher_core::icon_name(&fetched);
+                // Not through `edit`, which would put off locking.
+                let set = page.session().edit(move |safe| {
+                    for id in ids {
+                        // It may have been given an icon or another address, or
+                        // been deleted, meanwhile.
+                        let wanted = safe.entry(id).is_some_and(|entry| {
+                            entry.custom_icon().is_none()
+                                && crate::favicons::still_wanted(
+                                    entry.url().as_deref().map(String::as_str),
+                                    &fetched,
+                                )
+                        });
+                        if !wanted {
+                            continue;
+                        }
+                        if let Err(err) = safe.set_custom_icon(id, &icon, name.as_deref()) {
+                            log::warn!("Could not set an icon: {err}");
+                        }
+                    }
+                });
+                set.await;
+                if let Some(entry) = page.entry_page() {
+                    entry.refill_icons();
+                }
+            }
+            let Some(page) = weak.upgrade().filter(UnlockedDatabase::is_live) else {
+                return;
+            };
+            page.imp().icon_download.take();
+            let message = if found > 0 {
+                let mut message =
+                    ngettext("Downloaded {found} icon", "Downloaded {found} icons", found)
+                        .replace("{found}", &found.to_string());
+                if missing > 0 {
+                    message.push(' ');
+                    message.push_str(
+                        &ngettext(
+                            "({missing} site had none)",
+                            "({missing} sites had none)",
+                            missing,
+                        )
+                        .replace("{missing}", &missing.to_string()),
+                    );
+                }
+                page.auto_save();
+                message
+            } else {
+                gettext("No icons found")
+            };
+            page.toast(&message);
+        });
+    }
+
     /// Takes the contents off screen and stops everything that was running.
     pub fn shut_down(&self) {
         let imp = self.imp();
@@ -1108,6 +1221,9 @@ impl UnlockedDatabase {
             id.remove();
         }
         self.stop_sync();
+        if let Some(cancel) = imp.icon_download.take() {
+            cancel.store(true, Ordering::SeqCst);
+        }
         for (object, handler) in imp.handlers.take() {
             object.disconnect(handler);
         }
@@ -1281,6 +1397,7 @@ impl UnlockedSafe for UnlockedDatabase {
             "db.save_dirty" => self.save_action(),
             "db.save_copy" => self.save_copy(),
             "db.merge" => self.merge_from_file(),
+            "db.download_icons" => self.download_website_icons(),
             "db.add_entry" => self.add_entry(),
             "db.add_group" => self.add_group(),
             "db.settings" => self.show_settings(),

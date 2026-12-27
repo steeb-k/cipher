@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use cipher_core::browser::{
     BrowserHost, Connection, Handled, PairingRequest, PendingPairing, SaveError,
 };
-use cipher_core::{GeneratorSettings, Safe, Status};
+use cipher_core::{GeneratorSettings, Safe, Status, Uuid};
 
 use super::server::Answer;
 use crate::safe::{SafeHandle, Worker};
@@ -43,6 +43,8 @@ struct Host<'a> {
     worker: Option<&'a mut Worker>,
     frontend: &'a dyn Frontend,
     lock: &'a AtomicBool,
+    /// The entries saved by this request whose icons the browser asked for.
+    favicons: &'a Mutex<Vec<(Uuid, String)>>,
 }
 
 impl BrowserHost for Host<'_> {
@@ -85,6 +87,13 @@ impl BrowserHost for Host<'_> {
         None
     }
 
+    fn fetch_favicon(&mut self, entry: Uuid, url: &str) {
+        self.favicons
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((entry, url.to_owned()));
+    }
+
     fn request_unlock(&mut self) {
         self.frontend.request_unlock();
     }
@@ -111,10 +120,12 @@ fn on_safe<T: Send + 'static>(
     job: impl FnOnce(&mut Host<'_>) -> T + Send + 'static,
 ) -> Option<(T, Option<SafeHandle>)> {
     let lock = Arc::new(AtomicBool::new(false));
+    let favicons = Arc::new(Mutex::new(Vec::new()));
     // Handed on from one safe to the next until one takes it.
     let job = Arc::new(Mutex::new(Some(job)));
     for safe in safes {
         let (job, frontend_there, lock_there) = (job.clone(), frontend.clone(), lock.clone());
+        let favicons_there = favicons.clone();
         let result = safe
             .run(move |worker| {
                 if worker.session.is_locked() {
@@ -125,12 +136,18 @@ fn on_safe<T: Send + 'static>(
                     worker: Some(worker),
                     frontend: frontend_there.as_ref(),
                     lock: &lock_there,
+                    favicons: &favicons_there,
                 }))
             })
             .flatten();
         if let Some(result) = result {
             if lock.load(Ordering::SeqCst) {
                 frontend.lock(&safe);
+            }
+            let wanted =
+                std::mem::take(&mut *favicons.lock().unwrap_or_else(PoisonError::into_inner));
+            for (entry, url) in wanted {
+                download_favicon(safe.clone(), entry, url);
             }
             return Some((result, Some(safe)));
         }
@@ -141,8 +158,46 @@ fn on_safe<T: Send + 'static>(
         worker: None,
         frontend: frontend.as_ref(),
         lock: &lock,
+        favicons: &favicons,
     });
     Some((result, None))
+}
+
+/// Fetch the icon of an entry that the browser saved, and save again. Not
+/// waited for by the reply.
+fn download_favicon(safe: SafeHandle, entry: Uuid, url: String) {
+    let spawned = std::thread::Builder::new()
+        .name("favicon".into())
+        .spawn(move || {
+            let Some(icon) = crate::favicons::fetch_blocking(&url, &Arc::default()) else {
+                return;
+            };
+            // Not to a safe that was locked while the icon was fetched.
+            safe.run(move |worker| {
+                if worker.session.is_locked() || worker.discarded() {
+                    return;
+                }
+                let name = cipher_core::icon_name(&url);
+                let report = worker.without_draft(|worker| {
+                    worker.session.edit_and_save(|safe| {
+                        // Never in place of one the user chose.
+                        let wanted = safe
+                            .entry(entry)
+                            .is_some_and(|entry| entry.custom_icon().is_none());
+                        wanted && safe.set_custom_icon(entry, &icon, name.as_deref()).is_ok()
+                    })
+                });
+                worker.note(&report);
+                worker.changed = true;
+                if report.status == Status::Written {
+                    worker.external = true;
+                    worker.replaced = None;
+                }
+            });
+        });
+    if let Err(err) = spawned {
+        log::warn!("Could not fetch an icon: {err}");
+    }
 }
 
 /// The first half of a request, and the safe that it was about.

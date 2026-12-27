@@ -42,8 +42,30 @@ pub trait IconFetcher {
     fn get(&mut self, url: &str, limit: usize) -> Option<Fetched>;
 }
 
+/// Whether an address is of this machine or the local network, going by its
+/// spelling alone.
+pub fn is_local_host(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(name)) => {
+            let name = name.trim_end_matches('.').to_ascii_lowercase();
+            name == "localhost"
+                || [".localhost", ".local", ".home.arpa"]
+                    .iter()
+                    .any(|suffix| name.ends_with(suffix))
+        }
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+        Some(url::Host::Ipv6(ip)) => {
+            let first = ip.segments()[0];
+            // Unique local and link local.
+            ip.is_loopback() || first & 0xfe00 == 0xfc00 || first & 0xffc0 == 0xfe80
+        }
+        None => false,
+    }
+}
+
 /// The page to ask for the icon of an entry's URL: the root of its host over
-/// `https`. `None` for what is not a web address.
+/// `https`, or over `http` for an `http` address of the local network. `None`
+/// for what is not a web address.
 pub fn site_page(entry_url: &str) -> Option<String> {
     let text = entry_url.trim();
     let text = text.strip_prefix("//").unwrap_or(text);
@@ -58,6 +80,12 @@ pub fn site_page(entry_url: &str) -> Option<String> {
         (Url::parse(&format!("https://{text}")).ok()?, false)
     };
     let host = parsed.host_str().filter(|host| !host.is_empty())?;
+    if plain && is_local_host(&parsed) {
+        return Some(match parsed.port() {
+            Some(port) => format!("http://{host}:{port}/"),
+            None => format!("http://{host}/"),
+        });
+    }
     // The port of a plain address is not one that speaks TLS.
     Some(match parsed.port().filter(|_| !plain) {
         Some(port) => format!("https://{host}:{port}/"),

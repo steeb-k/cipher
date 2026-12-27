@@ -12,9 +12,9 @@ use std::sync::{mpsc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cipher_core::{
-    Audit, AuditOptions, ChangeError, CreateError, ExitOutcome, ExternalChanges, FileStorage, Kdf,
-    MergeResult, NewSafeOptions, OpenError, OuterCipher, Problem, ProblemKind, Report, Safe,
-    Session, Status, Storage as _, Uuid, Version as KdbxVersion,
+    Audit, AuditOptions, BreachCheck, ChangeError, CreateError, ExitOutcome, ExternalChanges,
+    FileStorage, Kdf, MergeResult, NewSafeOptions, OpenError, OuterCipher, Problem, ProblemKind,
+    Report, Safe, Session, Status, Storage as _, Uuid, Version as KdbxVersion,
 };
 use futures_channel::{mpsc as async_mpsc, oneshot};
 use futures_util::StreamExt;
@@ -25,8 +25,12 @@ use zeroize::Zeroizing;
 
 use super::snapshot::{versions, Changes, EntryDetail, Snapshot, Version};
 use super::worker::{self, Job, Message, Pending, Reply, Worker};
+use crate::config_manager;
 use crate::provider::key::{Key, TokenKey};
 use crate::provider::otp::TokenError;
+
+/// Wrong fingers that are allowed after each lock.
+pub const FINGERPRINT_TRIES: u32 = 3;
 
 /// What becomes of one part of the key when it is changed.
 #[derive(Clone, Default)]
@@ -257,6 +261,11 @@ mod imp {
         pub pending_locks: Cell<u32>,
         /// The user chose to lose the changes.
         pub discarded: Arc<AtomicBool>,
+        pub quick_ready: Cell<bool>,
+        /// The one attempt with the last characters of the password was made.
+        pub quick_spent: Cell<bool>,
+        /// Wrong fingers since the safe was locked.
+        pub wrong_fingers: Cell<u32>,
     }
 
     impl SafeSession {
@@ -321,6 +330,9 @@ impl SafeSession {
             imp.link.set(Arc::new(Link { jobs })).is_ok(),
             "a new object has no worker"
         );
+
+        // The tray icon says whether something is unlocked.
+        session.connect_notify_local(Some("locked"), |_, _| crate::tray::refresh());
 
         let weak = session.downgrade();
         glib::MainContext::ref_thread_default().spawn_local(async move {
@@ -449,6 +461,7 @@ impl SafeSession {
         imp.state_locked.set(state.locked);
         imp.state_dirty.set(state.dirty);
         imp.state_problem.replace(state.problem);
+        imp.quick_ready.set(state.quick_ready);
 
         let changes = state
             .snapshot
@@ -531,6 +544,79 @@ impl SafeSession {
         backup: Option<PathBuf>,
     ) -> impl Future<Output = Option<Result<UnlockInfo, UnlockError>>> {
         self.send(Pending::Other, move |worker| worker.unlock(key, backup))
+    }
+
+    /// Whether the locked safe can be unlocked again without its whole key:
+    /// the key was kept, and has a password.
+    pub fn quick_ready(&self) -> bool {
+        self.imp().quick_ready.get()
+    }
+
+    pub fn quick_spent(&self) -> bool {
+        self.imp().quick_spent.get()
+    }
+
+    /// There is one attempt after each lock, whatever becomes of it.
+    pub fn spend_quick(&self) {
+        self.imp().quick_spent.set(true);
+    }
+
+    /// The kept key goes once neither way of using it is left: switched off, or
+    /// its attempts used up.
+    pub fn forget_if_useless(&self) {
+        let quick = config_manager::get_quick_unlock() && !self.quick_spent();
+        let finger = config_manager::get_fingerprint_quick_unlock()
+            && self.wrong_fingers() < FINGERPRINT_TRIES;
+        if !quick && !finger {
+            self.forget_remembered();
+        }
+    }
+
+    /// Wrong fingers since the safe was locked, however often its page was
+    /// shown.
+    pub fn wrong_fingers(&self) -> u32 {
+        self.imp().wrong_fingers.get()
+    }
+
+    pub fn count_wrong_finger(&self) {
+        self.imp().wrong_fingers.set(self.wrong_fingers() + 1);
+    }
+
+    /// Unlock with the kept key if `typed` is the last four characters of its
+    /// password. `Some(None)` if it is not, or no key is kept.
+    pub fn quick_unlock(
+        &self,
+        typed: Zeroizing<String>,
+        backup: Option<PathBuf>,
+    ) -> impl Future<Output = Option<Option<Result<UnlockInfo, UnlockError>>>> {
+        self.send(Pending::Other, move |worker| {
+            let key = worker.remembered.as_ref()?;
+            let password = key.password_text();
+            let start = password.char_indices().rev().nth(3).map_or(0, |(at, _)| at);
+            if password.is_empty() || typed.as_str() != &password[start..] {
+                return None;
+            }
+            let key = key.clone();
+            Some(worker.unlock(key, backup))
+        })
+    }
+
+    /// Unlock with the kept key, after a matching finger. `Some(None)` if no
+    /// key is kept.
+    pub fn unlock_remembered(
+        &self,
+        backup: Option<PathBuf>,
+    ) -> impl Future<Output = Option<Option<Result<UnlockInfo, UnlockError>>>> {
+        self.send(Pending::Other, move |worker| {
+            let key = worker.remembered.clone()?;
+            Some(worker.unlock(key, backup))
+        })
+    }
+
+    /// Drop the kept key.
+    pub fn forget_remembered(&self) {
+        self.imp().quick_ready.set(false);
+        drop(self.send(Pending::Other, |worker| worker.remembered = None));
     }
 
     /// The recovery copies of the safe, the newest first. Can be asked for
@@ -746,11 +832,13 @@ impl SafeSession {
         })
     }
 
-    /// Merge another copy of the safe in.
+    /// Merge another copy of the safe in. Another safe altogether is left alone,
+    /// with `Ok(None)`, unless `other_safe` says it is wanted.
     pub fn merge_file(
         &self,
         path: PathBuf,
-    ) -> impl Future<Output = Option<Result<MergeResult, ProblemKind>>> {
+        other_safe: bool,
+    ) -> impl Future<Output = Option<Result<Option<MergeResult>, ProblemKind>>> {
         // Counted as an edit, so that quitting waits for it.
         let done = self.send(Pending::Edit, move |worker| {
             let bytes = match std::fs::read(&path) {
@@ -760,12 +848,19 @@ impl SafeSession {
                 }
             };
             let credentials = worker.credentials_for(&bytes)?;
+            if !other_safe {
+                match worker.session.is_copy_of_this(&bytes, &credentials)? {
+                    Ok(true) => {}
+                    Ok(false) => return Some(Ok(None)),
+                    Err(problem) => return Some(Err(problem)),
+                }
+            }
             let result =
                 worker.without_draft(|worker| worker.session.merge_from(&bytes, &credentials));
             worker.changed = true;
             worker.external = true;
             worker.replaced = None;
-            result
+            result.map(|result| result.map(Some))
         });
         async move { done.await.flatten() }
     }
@@ -851,12 +946,30 @@ impl SafeSession {
         async move { done.await.flatten() }
     }
 
+    /// The passwords to look up in the breach service, as they are now.
+    pub fn breach_check(&self) -> impl Future<Output = Option<BreachCheck>> {
+        self.read(|safe| {
+            safe.breach_check(AuditOptions {
+                include_recycled: true,
+            })
+        })
+    }
+
     /// Save, to the file or else to a recovery copy, and forget the safe.
     pub fn lock(&self) -> impl Future<Output = Option<ExitOutcome>> {
         // Nothing of it stays on the main loop.
         self.imp().snapshot.replace(Default::default());
-        let done = self.send(Pending::Lock, |worker| {
+        self.imp().quick_spent.set(false);
+        self.imp().wrong_fingers.set(0);
+        let remember =
+            config_manager::get_quick_unlock() || config_manager::get_fingerprint_quick_unlock();
+        let done = self.send(Pending::Lock, move |worker| {
             worker.discard_draft();
+            if let Some(key) = &worker.key {
+                // Without a password there is nothing to type a part of.
+                let remember = remember && !worker.discarded() && !key.password_text().is_empty();
+                worker.remembered = remember.then(|| key.clone());
+            }
             if worker.discarded() {
                 let storage = worker.session.storage().clone();
                 worker.replace_session(Session::new(storage));
@@ -962,6 +1075,7 @@ impl Worker {
         }
         let unlocked = unlocked?;
         self.key = Some(key);
+        self.remembered = None;
         self.changed = true;
 
         if let Some(backup) = backup {
@@ -1036,6 +1150,7 @@ impl Worker {
             match unlocked {
                 Ok(unlocked) => {
                     self.key = Some(key);
+                    self.remembered = None;
                     self.changed = true;
                     let mut recovered = true;
                     let unmerged = self.take_up_copies(unlocked.unmerged, &seed, &mut recovered);

@@ -251,6 +251,21 @@ impl YubiKeyRow {
         });
     }
 
+    /// The key and slot the safe was opened with last are not there, and
+    /// nothing else was chosen.
+    pub fn missing(&self) -> bool {
+        if self.selected().is_some() {
+            return false;
+        }
+        let state = self.0.state.borrow();
+        state.preferred.is_some_and(|wanted| {
+            !state
+                .found
+                .iter()
+                .any(|info| (info.serial(), info.slot()) == wanted)
+        })
+    }
+
     /// The key and slot chosen.
     pub fn selected(&self) -> Option<YubiKeyInfo> {
         self.0

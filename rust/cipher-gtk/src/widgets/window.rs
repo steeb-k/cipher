@@ -289,6 +289,7 @@ impl Window {
     pub fn set_unlocked_safe(&self, safe: Option<Rc<dyn UnlockedSafe>>) {
         self.imp().safe.replace(safe);
         crate::browser::service::refresh();
+        crate::tray::refresh();
     }
 
     /// What was shown with `send_notification`, the latest last.
@@ -305,11 +306,17 @@ impl Window {
     }
 
     pub fn send_notification(&self, notification: &str) {
+        self.show_notification(notification);
+    }
+
+    /// The same, handing back the toast, to take it down again.
+    pub fn show_notification(&self, notification: &str) -> adw::Toast {
         self.record_notification(notification);
         let toast = adw::Toast::new(notification);
         // Paths and error messages are not markup.
         toast.set_use_markup(false);
-        self.imp().toast_overlay.add_toast(toast);
+        self.imp().toast_overlay.add_toast(toast.clone());
+        toast
     }
 
     pub fn unlock_page(&self) -> Option<UnlockDatabase> {
@@ -567,7 +574,7 @@ impl Window {
     /// `do_close_request`; true keeps the window.
     fn handle_close_request(&self) -> bool {
         let quitting = self.imp().quitting.get();
-        if !quitting && crate::features::background() && config_manager::get_run_in_background() {
+        if !quitting && config_manager::get_run_in_background() {
             // Hide rather than close, so a browser extension keeps being
             // served. Nothing needs saving: the process stays.
             self.save_window_size();
@@ -598,6 +605,12 @@ impl Window {
         // Not closing yet, and perhaps not at all. Left set, a later press of
         // the close button would quit an application meant to stay.
         self.imp().quitting.set(false);
+
+        // What there is to ask cannot be asked in a hidden window.
+        let locked = self.unlocked_safe().is_some_and(|safe| safe.is_locked());
+        if (locked || !config_manager::get_save_automatically()) && !self.is_visible() {
+            self.present();
+        }
 
         let safe = self.unlocked_safe();
         if let Some(safe) = safe.filter(|safe| safe.is_locked()) {
@@ -708,8 +721,7 @@ impl Window {
         // unlocked safe enables it while it is dirty.
         for name in DATABASE_ACTIONS {
             let action = self.add_simple_action(name, None, Self::execute_database_action);
-            // There is no HTTP client to download icons with yet.
-            if matches!(*name, "db.save_dirty" | "db.download_icons") {
+            if *name == "db.save_dirty" {
                 action.set_enabled(false);
             }
         }
@@ -747,7 +759,7 @@ impl Window {
         if !config_manager::get_minimize_after_unlock() {
             return;
         }
-        if !crate::features::background() || !config_manager::get_run_in_background() {
+        if !config_manager::get_run_in_background() {
             log::debug!("Not minimizing after unlock: not running in the background");
             return;
         }

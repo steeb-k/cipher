@@ -5,8 +5,9 @@ which are loaded unmodified with gtk4-rs and libadwaita-rs.
 
 Safes are created, unlocked, browsed, edited, saved, locked and kept in step
 with changes made elsewhere through `cipher-core`, with key files, smart cards
-and YubiKeys, and they serve the browser extension. The tray, among others, is
-not ported yet; see "Not ported".
+and YubiKeys, and they serve the browser extension. Quick and fingerprint unlock,
+the tray, starting at login, locking on suspend, website icons and the breach
+check are there too; see "Not ported" for what is not.
 
 ## Build, run, test
 
@@ -19,8 +20,8 @@ cargo test --workspace
 
 Building needs the GTK 4, libadwaita and GtkSourceView 5 development files,
 `glib-compile-resources`, `glib-compile-schemas`, `msgfmt` and `xmllint`. Tests
-also need `sway`, `dbus-run-session`, `python3`, `openssl` and the `en_US.UTF-8`
-locale, and one of them Node and a checkout of Cipher Bridge beside this
+also need `sway`, `wtype`, `dbus-run-session`, `python3` with `gi`, `openssl`
+and the `en_US.UTF-8` locale, and one of them Node and a checkout of Cipher Bridge beside this
 repository (or named by `CIPHER_BRIDGE_DIR`), without which it says "skipped".
 
 The build compiles the GSettings schema and the translations of `po/` into its
@@ -35,8 +36,8 @@ it in your session therefore reads and writes your real settings under
 | `PKCS11_LIB` | The smart card module, by default `/usr/lib/opensc-pkcs11.so`. The variable `CIPHER_PKCS11_LIB` overrides it at run time. |
 
 `cargo test` never touches the real desktop: `tests/shell.rs`,
-`tests/safes.rs`, `tests/losses.rs`, `tests/providers.rs` and
-`tests/browser.rs` re-run themselves under `tests/headless.sh`, a private sway
+`tests/safes.rs`, `tests/losses.rs`, `tests/providers.rs`, `tests/browser.rs`,
+`tests/desktop.rs` and `tests/network.rs` re-run themselves under `tests/headless.sh`, a private sway
 and D-Bus session with a scratch home and in-memory settings. The same script runs
 other things there:
 
@@ -62,6 +63,17 @@ of its own in the scratch directory. `tests/data/yubico_transcripts.json` is wha
 `tests/browser.rs` covers the socket, the pairing question, the list of paired
 browsers, the registration (into scratch directories only) and the extension's
 own code talking to the application through `cipher-proxy`.
+
+`tests/desktop.rs` covers quick and fingerprint unlock, suspend and screen lock,
+the tray and starting at login. fprintd, logind, the screen savers, the status
+notifier watcher and the background portal are played by
+`tests/fakes/services.py` on the private bus. `headless.sh` makes that bus the
+system bus too, and in a test session the application refuses any other
+(`src/dbus.rs`), so the real services cannot be reached.
+
+`tests/network.rs` covers website icons and the breach check against a server of
+its own. In a test session requests to other than this machine are refused
+(`src/net.rs`).
 
 `tests/losses.rs` tries to lose something: edits that meet a save, a lock, a
 merge, a quit or a panic, and keys that change in parts. Some of it needs a
@@ -170,39 +182,106 @@ handing the interface back, the product names, and the waiting for a touch.
   borrowed. No lock is held while the user is asked, and the client is answered
   meanwhile.
 - `service.rs`: the setting, the pairing question, the signals. If another
-  instance is listening, integration stays off until the setting is switched
-  again or the application restarted, with only a message in the log.
+  instance is listening, the switch in the settings shows off and says why, and
+  switching it tries again.
 - `native_host.rs`: the manifests. Development builds do not register, and
   neither does a build without `cipher-proxy` beside it. A build that starts
   with integration off leaves the manifests alone.
 
-At most 32 clients are served. There is no limit on how long one may be idle, so
-another program of the same user can take all the places and keep browsers out.
+At most 32 clients are served. One that has not exchanged keys within 60 seconds
+is dropped, so that idle connections do not keep browsers out. A program of the
+same user that does exchange keys can still hold a place for as long as it likes.
 
 The proxy is `../cipher-proxy`. A development build listens in
 `$XDG_RUNTIME_DIR/io.github.steeb_k.Cipher.Devel`; point the proxy there with
 `CIPHER_BROWSER_SOCKET`.
 
+## Desktop integration
+
+All D-Bus is GDBus through `gio`, which GTK already brings in: it runs on the
+main loop, passes the file descriptor of the logind inhibitor and needs no
+second async runtime.
+
+- `fingerprint.rs`: fprintd. The reader is claimed only while an unlock page is
+  in the active window, a password has opened that safe in this run and the
+  screen is not locked. One task at a time brings claim and verification in line
+  with that. Only a match and a no-match count as attempts, three of them after
+  each lock, however often the page is shown. A match counts only while the page
+  still asks for one when it arrives, and unlocks only if neither the machine
+  nor its screen was locked in the quarter of a second that the page shows it.
+- `sleep.rs`: `PrepareForSleep` of logind with a delay inhibitor, and
+  `ActiveChanged` of the GNOME and freedesktop screen savers. The inhibitor is
+  let go once the safes are written and fprintd has answered the release of the
+  reader, and after four seconds in any case. A safe that is being unlocked when
+  either happens is locked again as soon as it is open, and the password field
+  is emptied.
+- `tray.rs`: a `StatusNotifierItem` with a `dbusmenu`.
+- `autostart.rs`: an entry in `$XDG_CONFIG_HOME/autostart`, or in a sandbox the
+  background portal. Development builds write nothing outside a test session.
+
+For quick and fingerprint unlock the composite key of a locked safe is kept in
+memory, only while one of the two settings is on, and never written anywhere. It
+belongs to the thread of that safe and is overwritten when it goes: when the
+safe is opened, when another safe takes the window, when both settings are off,
+when the file does not open with it anymore, and once the quick attempt and the
+three fingers are used up. A safe opened without a password keeps none. When the
+process ends it goes with the process, without being overwritten.
+Switching the settings on while a safe is locked takes effect after its next
+full unlock.
+
+`net.rs` makes the only network requests, with `ureq` (blocking, rustls with the
+platform's certificates, no cookie store, no async runtime). The core asks
+through `IconFetcher` and `BreachSource`, so another front end can bring its own.
+Of an entry's address only the host and the port are used, never its path, user
+name or password. A page or a redirect of a site on the internet cannot make
+Cipher ask this machine or the local network, by address or by a name that
+resolves there; the resolver that checks this uses `ureq`'s `unversioned` API,
+which may change in a minor release. Behind a proxy only the spelling of a host
+can be checked. HTTP and SOCKS proxies of the environment are used, except for
+the local network.
+
 ## Not ported
 
-| Python | Where |
-| --- | --- |
-| Quick and fingerprint unlock | `unlock_database.rs` |
-| Tray, autostart, run in background | `application.rs` |
-| `sleep_lock.SleepLock` | `application.rs` |
-| Passkeys | |
-| Favicon downloads, also those a browser asks for | `entry_page.rs`, `browser/host.rs` |
-| Online password breach check | `database_settings_dialog.rs` |
-| Import, export, packaging | |
-
-`src/features.rs` lists the settings without their feature. Their switches are
-off and gray and say so, what is stored for them is neither changed nor acted
-on, and the buttons for downloading icons and checking for breaches are gray.
+Passkeys and packaging. The Python application has no import or export beyond
+"Save a Copy" and "Merge from File", which are ported.
 
 ## Differences from Python
 
 Deliberate, where Python is wrong:
 
+- After a failed quick unlock attempt the key provider rows come back. Python
+  leaves them hidden, so a key file or card that is not remembered cannot be
+  chosen.
+- The key for quick unlock is kept only while quick or fingerprint unlock is on.
+  Python keeps it whenever a safe is locked.
+- There is one quick unlock attempt per lock, also if the safe is chosen again.
+- Starting fprintd on demand is allowed; it exits when it has nothing to do.
+- A safe that was being unlocked when the machine suspended, or its screen was
+  locked, stays locked.
+- Hiding the window and showing it again gives no more fingerprint attempts.
+  Python counts anew each time the page appears.
+- Suspending waits until the fingerprint reader is really released.
+- Locking with the screen also works outside a sandbox. Python relies on GTK,
+  and GTK 4.24 hears of a screen lock only through the desktop portal.
+- The tray item is registered again when the panel comes back, and "Show Window"
+  shows every window.
+- Quitting from the tray asks about unsaved changes in a window that is shown.
+- The autostart entry quotes the path, so it works with spaces in it. A portal
+  that refuses switches the setting off again. One that cannot be reached does so
+  only when the user has just changed the setting, not at startup, where it may
+  be late.
+- A YubiKey that is not connected is said to be missing, not that the password
+  is wrong.
+- A browser integration that could not take the socket is not shown as on.
+- Merging a file that is another safe asks first. Safes that the Python
+  application made share one root group, so two of those are told apart by having
+  nothing in common.
+- Website icons over plain `http` are only fetched from the local network, for
+  an entry whose URL says `http`. Downloading all icons leaves out the recycle
+  bin.
+- The breach check asks nothing until its button is pressed (Python asks the
+  website whether it is there when the dialog opens), and a failure is shown
+  instead of closing the application.
 - The tray rows of the settings dialog are gray from the start while Cipher does
   not run in the background. In Python the row's action overrides the initial
   value of the `sensitive` binding, so they gray out only once that setting

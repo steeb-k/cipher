@@ -6,7 +6,7 @@
 //! from a worker thread and mirrors [`Session::is_locked`],
 //! [`Session::is_dirty`] and [`Session::problem`] afterward.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io;
 use std::mem::discriminant;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
@@ -1036,6 +1036,21 @@ impl ExternalChanges {
     }
 }
 
+/// Whether some entry or group, now or once, was in both, or one of the two has
+/// never held any. The root groups are not looked at.
+fn has_common_past(one: &Safe, other: &Safe) -> bool {
+    let known = |safe: &Safe| -> HashSet<Uuid> {
+        safe.groups()
+            .skip(1)
+            .filter_map(|group| group.uuid())
+            .chain(safe.entries().filter_map(|entry| entry.uuid()))
+            .chain(safe.deleted_ids())
+            .collect()
+    };
+    let (one, other) = (known(one), known(other));
+    one.is_empty() || other.is_empty() || !one.is_disjoint(&other)
+}
+
 impl<S: Storage> Session<S> {
     /// A locked session.
     pub fn new(storage: S) -> Self {
@@ -1533,6 +1548,24 @@ impl<S: Storage> Session<S> {
             open_checked(contents, credentials)
                 .map_err(ProblemKind::Unreadable)
                 .and_then(|other| Ok(open.merge_in(other)?.0)),
+        )
+    }
+
+    /// Whether `contents` is a copy of this safe and not another one. `None` if
+    /// locked. The root group alone does not tell: the Python application gives
+    /// all the safes it makes the same one. So two that both hold something and
+    /// have nothing in common, not even the record of a deletion, are taken for
+    /// two safes.
+    pub fn is_copy_of_this(
+        &mut self,
+        contents: &[u8],
+        credentials: &Credentials,
+    ) -> Option<Result<bool, ProblemKind>> {
+        let open = self.unlocked()?;
+        Some(
+            open_checked(contents, credentials)
+                .map(|other| open.is_same_safe(&other) && has_common_past(&open.safe, &other))
+                .map_err(ProblemKind::Unreadable),
         )
     }
 

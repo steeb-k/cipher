@@ -43,7 +43,6 @@ const TESTS: &[Test] = &[
     ("msgids_match_python", msgids_match_python),
     ("strength_matches_python", strength_matches_python),
     ("typed_settings", typed_settings),
-    ("settings_without_a_feature", settings_without_a_feature),
     ("settings_dialog_switches", settings_dialog_switches),
     (
         "settings_dialog_values_colors_and_clear",
@@ -386,10 +385,15 @@ const NEW_STRINGS: &[&str] = &[
     "No new password was entered. Without a password, anyone who has the keyfile or hardware key can open this safe.",
     "_Remove Password",
     "_Keep Password",
-    // Key providers, recovery copies, browsers and what is not ported.
-    "Not available in this version yet",
-    "Downloading icons is not available yet",
-    "Checking for breaches is not available yet",
+    // The network, merging another safe and a second instance.
+    "Could not check for breaches",
+    "The breach service could not be reached. Try again later.",
+    "Merge a Different Safe?",
+    "{name} is not a copy of this safe. Merging adds everything in it to this safe.",
+    "Another instance of Cipher is already serving browsers",
+    "Browser integration could not be started",
+    "The YubiKey used for this safe is not connected",
+    // Key providers, recovery copies and browsers.
     "Paired Browsers",
     "Unlock a safe to see the browsers paired with it",
     "Revoke Access",
@@ -584,47 +588,7 @@ fn settings_dialog(app: &adw::Application) -> (Window, SettingsDialog) {
     (window, dialog)
 }
 
-/// What has no feature behind it is off, gray and says so, whatever is stored.
-fn settings_without_a_feature(app: &adw::Application) {
-    let store = settings::settings();
-    let keys = [
-        "autostart",
-        "run-in-background",
-        "start-minimized",
-        "minimize-after-unlock",
-        "quick-unlock",
-        "fingerprint-quick-unlock",
-        "lock-on-suspend",
-    ];
-    for key in keys {
-        store.set_boolean(key, true).unwrap();
-    }
-    let (_window, dialog) = settings_dialog(app);
-    let rows = all::<adw::SwitchRow>(&dialog);
-    let mut gray = Vec::new();
-    for row in &rows {
-        let key = row.action_name().unwrap();
-        let key = key.strip_prefix("settings.").unwrap();
-        if keys.contains(&key) {
-            assert!(!row.is_sensitive(), "{key}");
-            assert!(!row.is_active(), "{key}");
-            assert_eq!(
-                row.subtitle().as_deref(),
-                Some("Not available in this version yet"),
-                "{key}"
-            );
-            assert!(!WidgetExt::activate(row) || store.boolean(key), "{key}");
-            gray.push(key.to_owned());
-        } else {
-            assert!(row.is_sensitive(), "{key}");
-        }
-    }
-    assert_eq!(gray.len(), keys.len());
-}
-
 fn settings_dialog_switches(app: &adw::Application) {
-    // As if the tray were there.
-    cipher_gtk::features::set_background(true);
     let (_window, dialog) = settings_dialog(app);
     let rows = all::<adw::SwitchRow>(&dialog);
     let row_of = |key: &str| {
@@ -646,9 +610,6 @@ fn settings_dialog_switches(app: &adw::Application) {
     }
 
     for key in SWITCH_KEYS {
-        if cipher_gtk::features::unavailable(key) {
-            continue;
-        }
         let row = row_of(key);
         // From the store to the widget.
         for value in [false, true, false] {
@@ -675,7 +636,6 @@ fn settings_dialog_switches(app: &adw::Application) {
     WidgetExt::activate(row_of("remember-composite-key"));
     spin(50);
     assert!(settings::get_last_used_key_provider().is_empty());
-    cipher_gtk::features::set_background(false);
 }
 
 fn settings_dialog_values(app: &adw::Application) {
@@ -1385,7 +1345,6 @@ fn window_with_a_safe(app: &adw::Application) {
     assert_eq!(count(), 3);
 
     // Hiding after unlocking needs running in the background.
-    cipher_gtk::features::set_background(true);
     settings::set_minimize_after_unlock(true);
     window.set_view(View::UnlockedDatabase);
     spin(100);
@@ -1393,7 +1352,6 @@ fn window_with_a_safe(app: &adw::Application) {
     settings::set_run_in_background(true);
     window.set_view(View::UnlockedDatabase);
     wait_until("hidden", || !window.is_visible());
-    cipher_gtk::features::set_background(false);
 }
 
 fn save_dialog(window: &Window) -> SaveDialog {
@@ -1464,16 +1422,7 @@ fn closing_and_quitting(app: &adw::Application) {
     assert_eq!(count(), 0);
     reset(app);
 
-    // Without a tray, a stored setting does not hide the window.
-    settings::set_run_in_background(true);
-    let window = open_window(app);
-    window.close();
-    spin(200);
-    assert_eq!(count(), 0);
-    reset(app);
-
     // In the background, closing only hides.
-    cipher_gtk::features::set_background(true);
     settings::set_run_in_background(true);
     settings::set_window_size(710, 510);
     let window = open_window(app);
@@ -1522,7 +1471,6 @@ fn closing_and_quitting(app: &adw::Application) {
     spin(200);
     assert_eq!(count(), 1);
     assert!(application::windows(app)[0].is_visible());
-    cipher_gtk::features::set_background(false);
 }
 
 // Whole processes

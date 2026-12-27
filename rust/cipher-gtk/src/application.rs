@@ -15,6 +15,7 @@ use crate::config;
 use crate::config_manager;
 use crate::password_generator_dialog::PasswordGeneratorDialog;
 use crate::widgets::window::Window;
+use crate::{autostart, fingerprint, sleep, tray};
 
 /// The accelerators of `Application.add_global_accelerators`. `app.shortcuts`
 /// and its accelerator come from libadwaita.
@@ -87,8 +88,17 @@ fn startup(app: &adw::Application) {
     }
 
     connect_settings();
+    tray::apply_setting();
+    sleep::start();
+    autostart::apply_at_startup();
+    app.connect_screensaver_active_notify(|app| {
+        sleep::on_screen_saver(app.is_screensaver_active());
+    });
 
-    app.connect_window_removed(|_, _| service::refresh());
+    app.connect_window_removed(|_, _| {
+        service::refresh();
+        tray::refresh();
+    });
     // Browsers are served from the window used last.
     app.connect_active_window_notify(|_| service::refresh());
     // Only when on: an installed Cipher that is switched off leaves the
@@ -142,10 +152,18 @@ fn connect_settings() {
         service::apply_setting();
     });
 
-    // TODO `Application._update_tray_icon` and `tray.TrayIcon`.
     settings.connect_changed(Some(config_manager::RUN_IN_BACKGROUND), |_, _| {
-        log::debug!("TODO: tray icon");
+        tray::apply_setting();
     });
+    settings.connect_changed(Some(config_manager::ICON_COLOR), |_, _| {
+        tray::repaint();
+    });
+    for key in [
+        config_manager::QUICK_UNLOCK,
+        config_manager::FINGERPRINT_QUICK_UNLOCK,
+    ] {
+        settings.connect_changed(Some(key), |_, _| follow_quick_unlock());
+    }
 
     // What connected browsers are told of, or are served with.
     for key in [
@@ -160,22 +178,36 @@ fn connect_settings() {
         settings.value(key);
     }
 
-    // TODO `sleep_lock.SleepLock` (lock safes before suspend) and
-    // `Application._on_lock_on_suspend_changed`. Locking on session lock is
-    // `UnlockedDatabase`'s.
     settings.connect_changed(Some(config_manager::LOCK_ON_SUSPEND), |_, _| {
-        log::debug!("TODO: suspend inhibitor");
+        sleep::sync_inhibitor();
     });
-
-    // TODO `autostart.set_enabled`, on changes and once at every start.
     settings.connect_changed(Some(config_manager::AUTOSTART), |_, _| {
-        log::debug!("TODO: autostart entry");
+        autostart::apply_setting();
     });
     // GSettings reports changes only for keys that have been read.
     config_manager::get_browser_integration();
     config_manager::get_run_in_background();
     config_manager::get_lock_on_suspend();
     config_manager::get_autostart();
+    config_manager::get_icon_color();
+    config_manager::get_quick_unlock();
+    config_manager::get_fingerprint_quick_unlock();
+}
+
+/// Kept keys go when no way of using them is left, and the unlock pages follow.
+fn follow_quick_unlock() {
+    let Some(app) = gio::Application::default().and_downcast::<adw::Application>() else {
+        return;
+    };
+    for window in windows(&app) {
+        if let Some(session) = window.unlocked_safe().and_then(|safe| safe.session()) {
+            session.forget_if_useless();
+        }
+        if let Some(page) = window.unlock_page() {
+            page.offer_quick_ways();
+        }
+    }
+    fingerprint::kick();
 }
 
 fn setup_actions(app: &adw::Application) {
@@ -270,7 +302,8 @@ fn shutdown(app: &adw::Application) {
     service::stop();
     // Whatever is still unsaved by now has no other chance.
     save_before_exit(app);
-    // TODO `Application.do_shutdown`: stop the tray icon and `SleepLock.stop`.
+    tray::stop();
+    sleep::stop();
 }
 
 /// `do_activate`.
@@ -285,10 +318,7 @@ fn activate(app: &adw::Application) {
 
     // Only the first activation reaches this point. Without running in the
     // background there would be nothing to bring the window back with.
-    if crate::features::background()
-        && config_manager::get_start_minimized()
-        && config_manager::get_run_in_background()
-    {
+    if config_manager::get_start_minimized() && config_manager::get_run_in_background() {
         log::debug!("Starting minimized to the tray");
         return;
     }

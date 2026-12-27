@@ -171,6 +171,17 @@ fn the_page_asked_is_the_https_root_of_the_host() {
         ("example.com/login", Some("https://example.com/")),
         ("//example.com", Some("https://example.com/")),
         ("http://Example.com:8080/x?q", Some("https://example.com/")),
+        // Plain only for the local network, where there is often nothing else.
+        ("http://127.0.0.1:8080/x?q", Some("http://127.0.0.1:8080/")),
+        (
+            "http://user:pw@192.168.1.1/admin",
+            Some("http://192.168.1.1/"),
+        ),
+        ("http://nas.local/", Some("http://nas.local/")),
+        ("http://[::1]:81/", Some("http://[::1]:81/")),
+        ("http://[fd00::1]/", Some("http://[fd00::1]/")),
+        ("http://8.8.8.8:8080/", Some("https://8.8.8.8/")),
+        ("127.0.0.1:8080", Some("https://127.0.0.1:8080/")),
         (
             "https://example.com:8443/x",
             Some("https://example.com:8443/"),

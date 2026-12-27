@@ -54,6 +54,8 @@ pub(crate) struct State {
     pub jobs: u32,
     pub edits: u32,
     pub locks: u32,
+    /// A key with a password was kept for unlocking again.
+    pub quick_ready: bool,
     /// A job panicked, so that what it was for may not have been done.
     pub panicked: bool,
 }
@@ -71,6 +73,10 @@ pub(crate) struct Worker {
     /// What the safe was opened with: to ask for the password again before
     /// changing it, and to keep the part of the key that is not changed.
     pub key: Option<Key>,
+    /// The key of the locked safe, kept for quick and fingerprint unlock while
+    /// one of them is switched on. Only ever in memory, and never more than
+    /// Python keeps, which holds it whether they are or not.
+    pub remembered: Option<Key>,
     /// The user gave up what is not saved.
     discarded: Arc<AtomicBool>,
     draft: Option<Draft>,
@@ -94,6 +100,7 @@ impl Worker {
             session: Session::new(storage),
             path: path.to_owned(),
             key: None,
+            remembered: None,
             discarded,
             draft: None,
             changed: false,
@@ -280,6 +287,10 @@ impl Worker {
             external: std::mem::take(&mut self.external),
             replaced: self.replaced.replace(Vec::new()),
             jobs,
+            quick_ready: self
+                .remembered
+                .as_ref()
+                .is_some_and(|key| !key.password_text().is_empty()),
             edits: std::mem::take(&mut self.edits),
             locks: std::mem::take(&mut self.locks),
             panicked: std::mem::take(&mut self.panicked),

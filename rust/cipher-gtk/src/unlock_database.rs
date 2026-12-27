@@ -12,9 +12,10 @@ use gtk::{gio, glib};
 
 use crate::config_manager;
 use crate::provider::file_provider::KeyfileRow;
+use crate::provider::otp::TokenError;
 use crate::provider::rows::ProviderRows;
 use crate::recent_manager::RecentManager;
-use crate::safe::{CopyInfo, Key, SafeSession, UnlockError, UnlockInfo};
+use crate::safe::{CopyInfo, Key, SafeSession, UnlockError, UnlockInfo, FINGERPRINT_TRIES};
 use crate::unlocked_database::UnlockedDatabase;
 use crate::widgets::window::View;
 
@@ -55,6 +56,12 @@ mod imp {
         /// The user chose to open a recovery copy and has not given the right
         /// password for it yet.
         pub copies: RefCell<Vec<CopyInfo>>,
+        pub fprint_matched: Cell<bool>,
+        /// The reader was asked for again after a wrong finger.
+        pub fprint_again: Cell<bool>,
+        pub fprint_toast: RefCell<Option<adw::Toast>>,
+        /// The banner says that quick unlock is active.
+        pub quick_banner: Cell<bool>,
     }
 
     #[glib::object_subclass]
@@ -94,8 +101,6 @@ mod imp {
             self.parent_constructed();
             // The template cannot name the application icon.
             self.status_page.set_icon_name(Some(crate::config::APP_ID));
-            // TODO quick unlock and fingerprint: `UnlockDatabase.on_enter`,
-            // `on_leave` and `_map_fingerprint_reader`.
         }
     }
 
@@ -109,12 +114,15 @@ mod imp {
                     let handler = window.connect_is_active_notify(move |_| {
                         if let Some(page) = weak.upgrade() {
                             page.update_missing_file_banner();
+                            crate::fingerprint::kick();
                         }
                     });
                     self.active_handler.replace(Some(handler));
                 }
             }
             obj.update_missing_file_banner();
+            self.fprint_matched.set(false);
+            obj.offer_quick_ways();
         }
 
         fn unmap(&self) {
@@ -125,6 +133,13 @@ mod imp {
             {
                 window.disconnect(handler);
             }
+            // What was said about the tries does not hold the next time.
+            self.fingerprint_img.remove_css_class("error");
+            if let Some(toast) = self.fprint_toast.take() {
+                toast.dismiss();
+            }
+            self.fingerprint_img.set_visible(false);
+            crate::fingerprint::kick();
         }
     }
 
@@ -209,6 +224,160 @@ impl UnlockDatabase {
         self.imp().rows.borrow().clone()
     }
 
+    /// The session of the safe that was locked in this window, which goes on.
+    fn kept_session(&self) -> Option<SafeSession> {
+        let window = self.imp().window.upgrade()?;
+        let path = self.file()?.path()?;
+        window
+            .unlocked_safe()
+            .filter(|safe| safe.is_locked() && safe.path() == path)
+            .and_then(|safe| safe.session())
+    }
+
+    /// Whether the last characters of the password are enough now.
+    pub fn quick_unlock_offered(&self) -> bool {
+        config_manager::get_quick_unlock()
+            && self
+                .kept_session()
+                .is_some_and(|session| session.quick_ready() && !session.quick_spent())
+    }
+
+    /// Offer quick unlock and arm the reader, once what locking does is done.
+    pub(crate) fn offer_quick_ways(&self) {
+        let session = self.kept_session();
+        let weak = self.downgrade();
+        glib::spawn_future_local(async move {
+            if let Some(session) = session {
+                session.idle().await;
+            }
+            if let Some(page) = weak.upgrade() {
+                page.update_quick_unlock();
+                crate::fingerprint::kick();
+            }
+        });
+    }
+
+    fn update_quick_unlock(&self) {
+        let imp = self.imp();
+        if self.quick_unlock_offered() {
+            // A banner that says something else is about something worse.
+            if !imp.banner.is_revealed() {
+                self.show_banner(&gettext("Quick Unlock active"));
+                imp.quick_banner.set(true);
+                imp.provider_group.set_visible(false);
+            }
+        } else {
+            if imp.quick_banner.replace(false) {
+                self.close_banner();
+            }
+            imp.provider_group.set_visible(true);
+        }
+    }
+
+    /// Whether the reader may be claimed for this page at this instant: only
+    /// while the user is looking at it, as nothing else on the machine can use
+    /// the reader meanwhile.
+    pub(crate) fn fingerprint_wanted(&self) -> bool {
+        let imp = self.imp();
+        let Some(window) = imp.window.upgrade() else {
+            return false;
+        };
+        config_manager::get_fingerprint_quick_unlock()
+            && self.is_mapped()
+            && window.is_active()
+            && !window
+                .application()
+                .is_some_and(|app| app.is_screensaver_active())
+            && !crate::sleep::is_screen_locked()
+            && !crate::sleep::is_suspending()
+            && imp.unlock_button.is_sensitive()
+            && !imp.fprint_matched.get()
+            && self.kept_session().is_some_and(|session| {
+                session.quick_ready() && session.wrong_fingers() < FINGERPRINT_TRIES
+            })
+    }
+
+    pub(crate) fn show_fingerprint_reader(&self, shown: bool) {
+        self.imp().fingerprint_img.set_visible(shown);
+    }
+
+    /// The image keeps a class for a moment.
+    fn flash(&self, class: &'static str) {
+        let image = self.imp().fingerprint_img.clone();
+        image.add_css_class(class);
+        glib::timeout_add_local_once(std::time::Duration::from_millis(850), move || {
+            image.remove_css_class(class);
+        });
+    }
+
+    pub(crate) fn on_fingerprint_retry(&self) {
+        self.flash("retry");
+    }
+
+    fn fingerprint_toast(&self, message: &str) {
+        let imp = self.imp();
+        let Some(window) = imp.window.upgrade() else {
+            return;
+        };
+        imp.fingerprint_img.add_css_class("error");
+        let toast = window.show_notification(message);
+        imp.fprint_toast.replace(Some(toast));
+    }
+
+    pub(crate) fn on_fingerprint_no_match(&self) {
+        let imp = self.imp();
+        let Some(session) = self.kept_session() else {
+            return;
+        };
+        session.count_wrong_finger();
+        if session.wrong_fingers() >= FINGERPRINT_TRIES {
+            session.forget_if_useless();
+            self.fingerprint_toast(&gettext(
+                "Maximum tries reached. Please unlock using the password.",
+            ));
+        } else {
+            imp.fprint_again.set(true);
+            self.flash("warning");
+        }
+    }
+
+    /// The reader could not be claimed.
+    pub(crate) fn on_fingerprint_unavailable(&self) {
+        self.show_fingerprint_reader(false);
+        // Only said where the reader was in use a moment ago.
+        if self.imp().fprint_again.replace(false) && self.fingerprint_wanted() {
+            self.show_fingerprint_reader(true);
+            self.fingerprint_toast(&gettext("Please unlock using the password."));
+        }
+    }
+
+    pub(crate) fn on_fingerprint_match(&self) {
+        let imp = self.imp();
+        imp.fprint_matched.set(true);
+        imp.fprint_again.set(false);
+        imp.fingerprint_img.add_css_class("success");
+        let locks = crate::sleep::locks();
+        let weak = self.downgrade();
+        glib::timeout_add_local_once(std::time::Duration::from_millis(250), move || {
+            let Some(page) = weak.upgrade() else {
+                return;
+            };
+            page.imp().fingerprint_img.remove_css_class("success");
+            // Not if the user has left, or the machine or its screen was
+            // locked, in the meantime.
+            if page.is_mapped()
+                && crate::sleep::locks() == locks
+                && !crate::sleep::is_screen_locked()
+                && !crate::sleep::is_suspending()
+            {
+                page.unlock_with(Way::Finger);
+            } else {
+                page.imp().fprint_matched.set(false);
+                crate::fingerprint::kick();
+            }
+        });
+    }
+
     fn set_busy(&self, busy: bool) {
         let imp = self.imp();
         if busy {
@@ -231,6 +400,10 @@ impl UnlockDatabase {
     }
 
     pub fn unlock(&self) {
+        self.unlock_with(Way::Entered);
+    }
+
+    fn unlock_with(&self, way: Way) {
         let imp = self.imp();
         let (Some(window), Some(path)) = (imp.window.upgrade(), self.file().and_then(|f| f.path()))
         else {
@@ -247,6 +420,7 @@ impl UnlockDatabase {
                 .any(|safe| crate::safe::same_file(&safe.path(), &path))
         });
         if open_elsewhere {
+            imp.password_entry.set_text("");
             window.send_notification(
                 &gettext("Safe {path} is already open").replace("{path}", &path.to_string_lossy()),
             );
@@ -255,12 +429,14 @@ impl UnlockDatabase {
 
         // A safe that was locked here goes on with the same session, which may
         // hold changes that could not be saved.
-        let previous = window.unlocked_safe();
-        let kept = previous
-            .as_ref()
-            .filter(|safe| safe.is_locked() && safe.path() == path)
-            .and_then(|safe| safe.session());
+        let kept = self.kept_session();
+        // Every click uses up the one quick attempt.
+        let quick = way == Way::Entered && self.quick_unlock_offered();
         let session = kept.unwrap_or_else(|| SafeSession::new(&path));
+        if quick {
+            session.spend_quick();
+        }
+        let locks = crate::sleep::locks();
 
         let password = zeroize::Zeroizing::new(imp.password_entry.text().to_string());
         let Some(rows) = self.rows() else {
@@ -272,14 +448,58 @@ impl UnlockDatabase {
         let weak = self.downgrade();
         let weak_window = window.downgrade();
         glib::spawn_future_local(async move {
+            let kept = match way {
+                Way::Finger => session.unlock_remembered(backup.clone()).await,
+                Way::Entered if quick => {
+                    session.quick_unlock(password.clone(), backup.clone()).await
+                }
+                Way::Entered => Some(None),
+            };
+            let Some(kept) = kept else {
+                return;
+            };
+            if let Some(result) = kept {
+                let (Some(page), Some(window)) = (weak.upgrade(), weak_window.upgrade()) else {
+                    return;
+                };
+                if window.unlock_page().as_ref() != Some(&page) {
+                    session.lock().await;
+                    return;
+                }
+                page.set_busy(false);
+                match result {
+                    Ok(_) if crate::sleep::locks() != locks => page.stay_locked(&session),
+                    Ok(info) => page.on_unlocked(&window, &session, &path, &info, false),
+                    Err(err) => {
+                        // The kept key no longer opens the file.
+                        session.forget_remembered();
+                        page.update_quick_unlock();
+                        page.on_unlock_failed(&window, &err);
+                        page.offer_quick_ways();
+                    }
+                }
+                return;
+            }
+            if way == Way::Finger {
+                // The key was dropped meanwhile.
+                if let Some(page) = weak.upgrade() {
+                    page.set_busy(false);
+                    page.offer_quick_ways();
+                }
+                return;
+            }
             // A remembered key file may still be on its way, and the smart
             // card is asked here.
             let key = match rows.key(password).await {
                 Ok(key) => key,
                 Err(err) => {
                     log::warn!("Could not put the key together: {err}");
+                    if quick {
+                        session.forget_if_useless();
+                    }
                     if let Some(page) = weak.upgrade() {
                         page.set_busy(false);
+                        page.update_quick_unlock();
                         if let Some(window) = weak_window.upgrade() {
                             window.send_notification(&err.message());
                         }
@@ -318,10 +538,11 @@ impl UnlockDatabase {
             };
             page.set_busy(false);
             match result {
+                Ok(_) if crate::sleep::locks() != locks => page.stay_locked(&session),
                 Ok((copy, info)) => {
                     page.imp().copies.borrow_mut().clear();
                     page.close_banner();
-                    page.on_unlocked(&window, &session, &path, &info);
+                    page.on_unlocked(&window, &session, &path, &info, true);
                     if let Some(copy) = copy {
                         offer_to_save_back(&window, &session, &path, &copy);
                     }
@@ -329,7 +550,17 @@ impl UnlockDatabase {
                 Err(err) if copies.is_empty() => {
                     let missing = matches!(err, UnlockError::Open(OpenError::NotFound));
                     let damaged = matches!(err, UnlockError::Open(OpenError::Damaged(_)));
-                    page.on_unlock_failed(&window, &err);
+                    if quick {
+                        session.forget_if_useless();
+                        page.update_quick_unlock();
+                    }
+                    if rows.token_missing()
+                        && matches!(err, UnlockError::Open(OpenError::WrongCredentials))
+                    {
+                        page.on_token_missing(&window);
+                    } else {
+                        page.on_unlock_failed(&window, &err);
+                    }
                     if missing || damaged {
                         page.offer_recovery(&session, key, missing).await;
                     }
@@ -337,6 +568,21 @@ impl UnlockDatabase {
                 Err(err) => page.on_copy_failed(&window, &copies, &err),
             }
         });
+    }
+
+    /// The machine went to sleep, or its screen was locked, while the safe was
+    /// being opened.
+    fn stay_locked(&self, session: &SafeSession) {
+        drop(session.lock());
+        // Whoever comes next is not to find it filled in.
+        self.imp().password_entry.set_text("");
+        self.offer_quick_ways();
+    }
+
+    fn on_token_missing(&self, window: &Window) {
+        let imp = self.imp();
+        window.send_notification(&gettext("The YubiKey used for this safe is not connected"));
+        imp.password_entry.grab_focus();
     }
 
     /// The safe's file cannot be used; say what was set aside and offer it.
@@ -403,6 +649,10 @@ impl UnlockDatabase {
         let imp = self.imp();
         let err = match err {
             UnlockError::Open(err) => err,
+            UnlockError::Token(TokenError::NotConnected) => {
+                self.on_token_missing(window);
+                return;
+            }
             UnlockError::Token(_) => {
                 window.send_notification(&gettext("Failed to generate composite key"));
                 imp.password_entry.grab_focus();
@@ -426,11 +676,20 @@ impl UnlockDatabase {
         imp.password_entry.grab_focus();
     }
 
-    fn on_unlocked(&self, window: &Window, session: &SafeSession, path: &Path, info: &UnlockInfo) {
+    /// `rows_used` says that the key came from the rows of this page, so that
+    /// they are what is to be remembered about it.
+    fn on_unlocked(
+        &self,
+        window: &Window,
+        session: &SafeSession,
+        path: &Path,
+        info: &UnlockInfo,
+        rows_used: bool,
+    ) {
         let imp = self.imp();
         imp.password_entry.remove_css_class("error");
         imp.password_entry.set_text("");
-        remember(path, self.rows());
+        remember(path, self.rows(), rows_used);
 
         let group = window
             .unlocked_database()
@@ -476,6 +735,13 @@ impl UnlockDatabase {
             });
         }
     }
+}
+
+/// How the user asked for the safe to be unlocked.
+#[derive(Clone, Copy, PartialEq)]
+enum Way {
+    Entered,
+    Finger,
 }
 
 pub const RECOVERY_DIALOG: &str = "recovery-copy";
@@ -579,11 +845,14 @@ async fn offer_unmerged(window: &Window, session: &SafeSession, copies: Vec<Copy
 
 /// `add_to_history`: the recent list, the safe to reopen and, if wanted, the
 /// key providers it was opened with.
-fn remember(path: &Path, rows: Option<ProviderRows>) {
+fn remember(path: &Path, rows: Option<ProviderRows>, rows_used: bool) {
     let file = gio::File::for_path(path);
     let uri = file.uri();
     RecentManager::new().add_item(&file);
     config_manager::set_last_opened_database(&uri);
+    if !rows_used && config_manager::get_remember_composite_key() {
+        return;
+    }
 
     let mut providers = config_manager::get_last_used_key_provider();
     let config = rows

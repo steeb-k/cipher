@@ -53,8 +53,8 @@ pub use credentials::{Credentials, KeySource};
 pub use edit::{TimeField, Trashed};
 pub use error::Error;
 pub use favicon::{
-    fetch_icon, icon_candidates, icon_name, normalize_icon, site_page, Fetched, IconFetcher,
-    ICON_SIZE, MAX_ICON_BYTES, MAX_PAGE_BYTES,
+    fetch_icon, icon_candidates, icon_name, is_local_host, normalize_icon, site_page, Fetched,
+    IconFetcher, ICON_SIZE, MAX_ICON_BYTES, MAX_PAGE_BYTES,
 };
 pub use generate::{generate_password, GeneratorSettings};
 pub use id::Uuid;

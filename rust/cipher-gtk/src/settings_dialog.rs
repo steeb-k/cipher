@@ -12,6 +12,7 @@ use crate::safe::SafeSession;
 use gtk::{gio, glib};
 use serde_json::Map;
 
+use crate::browser::service;
 use crate::config_manager;
 use crate::recent_manager::RecentManager;
 
@@ -274,29 +275,65 @@ fn none_paired(list: &adw::ExpanderRow) {
     list.set_enable_expansion(false);
 }
 
-/// Shows the setting as off and grays out its row.
-fn unavailable_action(key: &str) -> gio::SimpleAction {
-    let action = gio::SimpleAction::new_stateful(key, None, &false.to_variant());
-    action.set_enabled(false);
+/// Browser integration is on only while this instance serves browsers, which
+/// it cannot while another one does. Switching an integration that failed
+/// tries again.
+fn browser_action(settings: &gio::Settings) -> gio::SimpleAction {
+    let key = config_manager::BROWSER_INTEGRATION;
+    let on = |settings: &gio::Settings| {
+        settings.boolean(config_manager::BROWSER_INTEGRATION) && service::failure().is_none()
+    };
+    let action = gio::SimpleAction::new_stateful(key, None, &on(settings).to_variant());
+    let store = settings.clone();
+    action.connect_activate(move |action, _| {
+        let wanted = !on(&store);
+        if let Err(err) = store.set_boolean(key, wanted) {
+            log::warn!("Could not write a setting: {err}");
+        }
+        service::apply_setting();
+        action.set_state(&on(&store).to_variant());
+    });
+    let weak = action.downgrade();
+    settings.connect_changed(Some(key), move |settings, _| {
+        if let Some(action) = weak.upgrade() {
+            action.set_state(&on(settings).to_variant());
+        }
+    });
+    settings.boolean(key);
     action
 }
 
-/// Says under each grayed row why it is.
-fn explain_unavailable(widget: &gtk::Widget) {
+/// Says under the browser row why it is off although it was switched on.
+fn explain_browser_failure(widget: &gtk::Widget) {
+    let failure = service::failure();
     if let Some(row) = widget.downcast_ref::<adw::SwitchRow>() {
-        let key = row
-            .action_name()
-            .and_then(|name| name.strip_prefix("settings.").map(str::to_owned));
-        if key.is_some_and(|key| crate::features::unavailable(&key)) {
-            row.set_subtitle(&gettext("Not available in this version yet"));
+        if row.action_name().as_deref() == Some("settings.browser-integration") {
+            let shown = row.widget_name() == BROWSER_FAILED;
+            if let Some(failure) = failure {
+                if !shown {
+                    let usual = row.subtitle().unwrap_or_default();
+                    row.set_widget_name(BROWSER_FAILED);
+                    let weak = row.downgrade();
+                    // Back to what it said, once it works.
+                    row.connect_active_notify(move |row| {
+                        if let Some(shown) = weak.upgrade().filter(|_| row.is_active()) {
+                            shown.set_subtitle(&usual);
+                        }
+                    });
+                }
+                row.set_subtitle(&failure);
+            }
+            return;
         }
     }
     let mut child = widget.first_child();
     while let Some(widget) = child {
-        explain_unavailable(&widget);
+        explain_browser_failure(&widget);
         child = widget.next_sibling();
     }
 }
+
+const BROWSER_FAILED: &str = "browser-integration-failed";
 
 impl Default for SettingsDialog {
     fn default() -> Self {
@@ -311,8 +348,23 @@ impl SettingsDialog {
         let settings = config_manager::new_settings();
 
         for key in SWITCH_KEYS {
-            if crate::features::unavailable(key) {
-                group.add_action(&unavailable_action(key));
+            if *key == config_manager::BROWSER_INTEGRATION {
+                let action = browser_action(&settings);
+                let weak = self.downgrade();
+                action.connect_state_notify(move |_| {
+                    let weak = weak.clone();
+                    glib::idle_add_local_once(move || {
+                        if let Some(dialog) = weak.upgrade() {
+                            explain_browser_failure(dialog.upcast_ref());
+                        }
+                    });
+                });
+                action.connect_activate(glib::clone!(
+                    #[weak(rename_to = dialog)]
+                    self,
+                    move |_, _| explain_browser_failure(dialog.upcast_ref())
+                ));
+                group.add_action(&action);
                 continue;
             }
             if TRAY_KEYS.contains(key) {
@@ -361,6 +413,6 @@ impl SettingsDialog {
 
         self.insert_action_group("settings", Some(&group));
         // The rows are not reachable before the dialog is shown.
-        self.connect_map(|dialog| explain_unavailable(dialog.upcast_ref()));
+        self.connect_map(|dialog| explain_browser_failure(dialog.upcast_ref()));
     }
 }

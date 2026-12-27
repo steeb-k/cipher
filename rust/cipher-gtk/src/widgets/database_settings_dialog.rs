@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! `gsecrets/widgets/database_settings_dialog.py`. The check for breached
-//! passwords needs an HTTP client, which is not a dependency yet.
+//! `gsecrets/widgets/database_settings_dialog.py`.
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use adw::prelude::*;
 use adw::subclass::prelude::*;
-use cipher_core::{ChangeError, Kdf, OuterCipher, Strength, Uuid};
+use cipher_core::{BreachError, ChangeError, Kdf, OuterCipher, Strength, Uuid};
 use gettextrs::gettext;
-use gtk::glib;
+use gtk::{gio, glib};
 
 use crate::config_manager;
+use crate::net::BreachRanges;
 use crate::provider::file_provider::{KeyfileRow, CONFIG_NAME as FILE_CONFIG};
 use crate::provider::pkcs11_provider::CONFIG_NAME as CARD_CONFIG;
 use crate::provider::rows::ProviderRows;
@@ -18,6 +20,8 @@ use crate::safe::{CredentialsError, KeyChange};
 use crate::unlocked_database::UnlockedDatabase;
 
 mod imp {
+    use std::cell::RefCell;
+
     use super::*;
 
     #[derive(Default, gtk::CompositeTemplate)]
@@ -71,6 +75,10 @@ mod imp {
         pub hibp_spinner: TemplateChild<adw::Spinner>,
         #[template_child]
         pub hibp_refresh_button: TemplateChild<gtk::Button>,
+        /// What the breach check said.
+        pub breach_rows: RefCell<Vec<adw::ActionRow>>,
+        /// Set when the dialog closes, to stop asking.
+        pub cancel: Arc<AtomicBool>,
         #[template_child]
         pub confirm_password_entry: TemplateChild<adw::PasswordEntryRow>,
         #[template_child]
@@ -152,8 +160,8 @@ mod imp {
 
         #[template_callback]
         fn on_hibp_refresh_clicked(_emitter: &gtk::Button, page: &super::DatabaseSettingsDialog) {
-            // The button is insensitive: the check is not ported.
             crate::record_call(page, "on_hibp_refresh_clicked");
+            page.check_breaches();
         }
     }
 
@@ -167,9 +175,12 @@ mod imp {
                 .unwrap_or_else(|_| unreachable!("constructed once"));
             self.hibp_stack.set_visible_child_name("button");
             self.hibp_refresh_button.set_widget_name("hibp-refresh");
-            self.hibp_refresh_button.set_sensitive(false);
-            self.hibp_group
-                .set_description(Some(&gettext("Checking for breaches is not available yet")));
+            // Nothing is asked of the service before the button is pressed.
+            // Python asks its website whether it is there when the dialog
+            // opens.
+            let cancel = self.cancel.clone();
+            self.obj()
+                .connect_closed(move |_| cancel.store(true, Ordering::SeqCst));
         }
     }
     impl WidgetImpl for DatabaseSettingsDialog {}
@@ -333,6 +344,87 @@ impl DatabaseSettingsDialog {
                     _ => "Unknown",
                 }));
         });
+    }
+
+    fn show_breach_row(&self, row: adw::ActionRow) {
+        let imp = self.imp();
+        imp.hibp_group.add(&row);
+        imp.breach_rows.borrow_mut().push(row);
+    }
+
+    /// Look up every password by the first characters of its hash.
+    fn check_breaches(&self) {
+        let imp = self.imp();
+        let Some(database) = self.database() else {
+            return;
+        };
+        if imp.hibp_stack.visible_child_name().as_deref() == Some("spinner") {
+            return;
+        }
+        database.start_lock_timer();
+        for row in imp.breach_rows.take() {
+            imp.hibp_group.remove(&row);
+        }
+        imp.hibp_stack.set_visible_child_name("spinner");
+        let passwords = database.session().breach_check();
+        let cancel = imp.cancel.clone();
+        let snapshot = database.snapshot();
+        let weak = self.downgrade();
+        glib::spawn_future_local(async move {
+            let Some(passwords) = passwords.await else {
+                return;
+            };
+            let found = gio::spawn_blocking(move || {
+                passwords
+                    .run(&mut BreachRanges::new(cancel))
+                    .map_err(|err| match err {
+                        BreachError::Source(err) => crate::net::kind(&err),
+                        BreachError::BadRange(err) => err.to_string(),
+                    })
+            })
+            .await;
+            let Some(dialog) = weak.upgrade() else {
+                return;
+            };
+            let imp = dialog.imp();
+            match found {
+                Ok(Ok(found)) => {
+                    imp.hibp_stack.set_visible_child_name("button");
+                    imp.hibp_stack.set_visible(false);
+                    for (id, _count) in &found {
+                        let row = adw::ActionRow::builder().use_markup(false).build();
+                        if let Some(item) = snapshot.get(*id) {
+                            row.set_title(&item.title);
+                            row.set_subtitle(&item.username);
+                        }
+                        dialog.show_breach_row(row);
+                    }
+                    if found.is_empty() {
+                        let row = adw::ActionRow::builder()
+                            .title(gettext("No records found"))
+                            .build();
+                        dialog.show_breach_row(row);
+                    }
+                }
+                // Python's application closes when the network fails.
+                Ok(Err(reason)) => {
+                    log::warn!("The breach check failed: {reason}");
+                    dialog.breach_check_failed();
+                }
+                Err(_) => dialog.breach_check_failed(),
+            }
+        });
+    }
+
+    fn breach_check_failed(&self) {
+        self.imp().hibp_stack.set_visible_child_name("button");
+        let row = adw::ActionRow::builder()
+            .title(gettext("Could not check for breaches"))
+            .subtitle(gettext(
+                "The breach service could not be reached. Try again later.",
+            ))
+            .build();
+        self.show_breach_row(row);
     }
 
     fn fill_audit(&self, database: &UnlockedDatabase) {

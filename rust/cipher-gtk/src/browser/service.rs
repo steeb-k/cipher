@@ -57,6 +57,8 @@ thread_local! {
     static DIALOGS: RefCell<BTreeMap<u64, adw::AlertDialog>> =
         const { RefCell::new(BTreeMap::new()) };
     static WATCHED: RefCell<Vec<glib::WeakRef<SafeSession>>> = const { RefCell::new(Vec::new()) };
+    /// Why the server is not running although the setting asks for it.
+    static FAILURE: RefCell<Option<String>> = const { RefCell::new(None) };
     static INSTALLATION: RefCell<Option<Option<Installation>>> = const { RefCell::new(None) };
 }
 
@@ -116,6 +118,11 @@ pub fn is_running() -> bool {
     RUNNING.with(|r| r.borrow().is_some())
 }
 
+/// Why browsers are not served although the setting asks for it, to be shown.
+pub fn failure() -> Option<String> {
+    FAILURE.with_borrow(Clone::clone)
+}
+
 /// Follow the setting: at startup and whenever it changes.
 pub fn apply_setting() {
     if config_manager::get_browser_integration() {
@@ -140,9 +147,16 @@ fn start() {
         Ok(server) => server,
         Err(error) => {
             log::error!("Could not start the browser server: {error}");
+            let message = if error.kind() == std::io::ErrorKind::AddrInUse {
+                gettext("Another instance of Cipher is already serving browsers")
+            } else {
+                gettext("Browser integration could not be started")
+            };
+            FAILURE.set(Some(message));
             return;
         }
     };
+    FAILURE.set(None);
     RUNNING.with(|r| {
         r.replace(Some(Running {
             server,
@@ -157,6 +171,7 @@ fn start() {
 
 /// Cut every client off and stop listening.
 pub fn stop() {
+    FAILURE.set(None);
     let running = RUNNING.with(RefCell::take);
     drop(running);
     let dialogs = DIALOGS.with(RefCell::take);

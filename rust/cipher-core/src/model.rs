@@ -227,6 +227,17 @@ impl Safe {
         })
     }
 
+    /// The entries and groups that are on record as deleted.
+    pub(crate) fn deleted_ids(&self) -> impl Iterator<Item = Uuid> + '_ {
+        self.document()
+            .root
+            .child("Root")
+            .and_then(|root| root.child("DeletedObjects"))
+            .into_iter()
+            .flat_map(|deleted| deleted.children_named("DeletedObject"))
+            .filter_map(uuid_of)
+    }
+
     pub fn root_group(&self) -> Option<GroupRef<'_>> {
         root_group_element(self).map(|element| GroupRef {
             safe: self,
