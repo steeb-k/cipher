@@ -36,6 +36,9 @@ jobs:
             openssl nodejs adwaita-icon-theme ttf-dejavu
           echo 'en_US.UTF-8 UTF-8' >> /etc/locale.gen
           locale-gen
+          # The package gives sway a capability the container cannot grant, and
+          # then it cannot be started at all. The tests do not need it.
+          setcap -r /usr/bin/sway
 
       - uses: actions/checkout@v7
 
