@@ -59,10 +59,14 @@ jobs:
           runuser -u builder -- env HOME=/home/builder sh -c
           'cd rust && cargo clippy --workspace --all-targets --locked -- -D warnings'
 
+      # Built first, because the browser tests start cipher-proxy, and testing
+      # one package does not build the program of another.
       # The GTK suites run themselves under cipher-gtk/tests/headless.sh. The one
       # that needs a checkout of Cipher Bridge says "skipped".
       - name: Test
-        run: runuser -u builder -- env HOME=/home/builder sh -c 'cd rust && cargo test --workspace --locked'
+        run: >-
+          runuser -u builder -- env HOME=/home/builder sh -c
+          'cd rust && cargo build --workspace --locked && cargo test --workspace --locked'
 
   flatpak:
     name: Development Flatpak (x86_64)
