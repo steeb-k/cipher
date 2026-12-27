@@ -78,3 +78,7 @@ harness = false
 [[test]]
 name = "network"
 harness = false
+
+[[test]]
+name = "firsthand"
+harness = false

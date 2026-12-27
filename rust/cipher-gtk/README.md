@@ -38,7 +38,7 @@ it in your session therefore reads and writes your real settings under
 
 `cargo test` never touches the real desktop: `tests/shell.rs`,
 `tests/safes.rs`, `tests/losses.rs`, `tests/providers.rs`, `tests/browser.rs`,
-`tests/desktop.rs` and `tests/network.rs` re-run themselves under `tests/headless.sh`, a private sway
+`tests/desktop.rs`, `tests/network.rs` and `tests/firsthand.rs` re-run themselves under `tests/headless.sh`, a private sway
 and D-Bus session with a scratch home and in-memory settings. Its directory is
 made under `TMPDIR`, which has to be short: the browser socket is in it, and the
 path of a Unix socket cannot be longer than 107 bytes. The same script runs
@@ -338,6 +338,23 @@ Deliberate, where Python is wrong:
 - A YubiKey that is not connected is said to be missing, not that the password
   is wrong.
 - A browser integration that could not take the socket is not shown as on.
+- "Save Automatically", "Run in the Background" and "Browser Integration" are on
+  by default (the schema is shared, so in Python too).
+- The first save after unlocking keeps a backup of the file as it was; Safe
+  Settings offers a copy of it, and so does the unlock page if the file is
+  missing or damaged and nothing else was set aside.
+- A window is only hidden while a tray host is there to bring it back with.
+  Without one, closing quits, and the settings say so. Starting minimized waits
+  ten seconds for a panel before it shows the window. If the tray goes away, a
+  hidden window is shown again after the same ten seconds, and at once if running
+  in the background is switched off.
+- Opening a safe that is already open brings its window to the front, also from
+  the command line, and also by another spelling of its path or by the path the
+  document portal gives. Python says "Safe is already open" and leaves it there.
+  A new window does not reopen a safe that another one has. If two windows
+  unlock one safe at the same time, the second one gives way. Hard links count as
+  one file until a save, which gives the saved name a file of its own.
+- Errors that have an obvious next step have a button for it.
 - Merging a file that is another safe asks first. Safes that the Python
   application made share one root group, so two of those are told apart by having
   nothing in common.

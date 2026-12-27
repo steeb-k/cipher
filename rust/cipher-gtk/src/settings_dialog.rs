@@ -335,6 +335,49 @@ fn explain_browser_failure(widget: &gtk::Widget) {
 
 const BROWSER_FAILED: &str = "browser-integration-failed";
 
+/// Says under the row for running in the background that closing quits all the
+/// same, as long as there is no tray.
+fn explain_missing_tray(dialog: &SettingsDialog) {
+    let Some(row) = switch_row(dialog.upcast_ref(), "settings.run-in-background") else {
+        return;
+    };
+    // Once: the dialog can be mapped again.
+    if row.widget_name() == TRAY_ROW {
+        return;
+    }
+    row.set_widget_name(TRAY_ROW);
+    let usual = row.subtitle().unwrap_or_default();
+    let explain = move |row: &adw::SwitchRow| {
+        if row.is_active() && !crate::tray::has_host() {
+            row.set_subtitle(&gettext(
+                "No system tray was found, so closing the window quits Cipher. On GNOME this takes an extension for tray icons.",
+            ));
+        } else {
+            row.set_subtitle(&usual);
+        }
+    };
+    explain(&row);
+    row.connect_active_notify(explain);
+}
+
+const TRAY_ROW: &str = "run-in-background";
+
+fn switch_row(widget: &gtk::Widget, action: &str) -> Option<adw::SwitchRow> {
+    if let Some(row) = widget.downcast_ref::<adw::SwitchRow>() {
+        if row.action_name().as_deref() == Some(action) {
+            return Some(row.clone());
+        }
+    }
+    let mut child = widget.first_child();
+    while let Some(widget) = child {
+        if let Some(row) = switch_row(&widget, action) {
+            return Some(row);
+        }
+        child = widget.next_sibling();
+    }
+    None
+}
+
 impl Default for SettingsDialog {
     fn default() -> Self {
         glib::Object::new()
@@ -413,6 +456,9 @@ impl SettingsDialog {
 
         self.insert_action_group("settings", Some(&group));
         // The rows are not reachable before the dialog is shown.
-        self.connect_map(|dialog| explain_browser_failure(dialog.upcast_ref()));
+        self.connect_map(|dialog| {
+            explain_browser_failure(dialog.upcast_ref());
+            explain_missing_tray(dialog);
+        });
     }
 }

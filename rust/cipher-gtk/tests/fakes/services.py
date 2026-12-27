@@ -49,7 +49,9 @@ XML = """
   <signal name="ActiveChanged"><arg type="b"/></signal>
  </interface>
  <interface name="org.kde.StatusNotifierWatcher">
+  <property name="IsStatusNotifierHostRegistered" type="b" access="read"/>
   <method name="RegisterStatusNotifierItem"><arg type="s" direction="in"/></method>
+  <signal name="StatusNotifierHostUnregistered"/>
  </interface>
  <interface name="org.freedesktop.portal.Background">
   <method name="RequestBackground">
@@ -154,7 +156,10 @@ class Fakes:
         connection = connect()
         for path, interface in objects:
             connection.register_object(
-                path, NODE.lookup_interface(interface), self.method
+                path,
+                NODE.lookup_interface(interface),
+                self.method,
+                self.property,
             )
         own(connection, name)
         self.running[service] = connection
@@ -214,6 +219,15 @@ class Fakes:
                         GLib.Variant("(b)", (value,)),
                         to,
                     )
+            elif what == "tray-host-gone":
+                name, objects = SERVICES["watcher"]
+                self.emit(
+                    self.running["watcher"],
+                    objects[0][0],
+                    name,
+                    "StatusNotifierHostUnregistered",
+                    None,
+                )
             elif what == "forged-match":
                 self.status("verify-match", True, forged=True, to=to)
             elif what == "screensaver":
@@ -250,6 +264,10 @@ class Fakes:
             if not readable or os.read(fd, 1):
                 open_ones += 1
         return open_ones
+
+    def property(self, _c, _sender, _path, _interface, name):
+        """The mode "no" of a property makes it false."""
+        return GLib.Variant("b", self.modes.get(name) != "no")
 
     def method(self, connection, sender, path, interface, method, params, invocation):
         args = params.unpack() if method != "RequestBackground" else ()

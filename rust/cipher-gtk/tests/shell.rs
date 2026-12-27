@@ -32,6 +32,10 @@ use cipher_gtk::widgets::password_level_bar::PasswordLevelBar;
 use cipher_gtk::widgets::window::{self, View, Window};
 use gtk::{gdk, gio, glib};
 
+#[allow(dead_code)]
+#[path = "common/fakes.rs"]
+mod fakes;
+
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
 static PROBLEMS: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -200,6 +204,13 @@ fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
         );
         spin(20);
     }
+}
+
+/// A tray, without which no window is hidden, until it is dropped.
+fn tray_host() -> fakes::Fakes {
+    let fakes = fakes::Fakes::start();
+    fakes.serve("watcher");
+    fakes
 }
 
 /// Default settings and no windows.
@@ -391,8 +402,8 @@ const NEW_STRINGS: &[&str] = &[
     "The breach service could not be reached. Try again later.",
     "Merge a Different Safe?",
     "{name} is not a copy of this safe. Merging adds everything in it to this safe.",
-    "Another instance of Cipher is already serving browsers",
-    "Browser integration could not be started",
+    "Another instance of Cipher is already serving browsers. Quit it, then switch this on again.",
+    "Browser integration could not be started. Switch this on to try again.",
     "The YubiKey used for this safe is not connected",
     // Key providers, recovery copies and browsers.
     "Paired Browsers",
@@ -429,6 +440,27 @@ const NEW_STRINGS: &[&str] = &[
     "_Later",
     "Merged the copy into the safe",
     "The copy does not open with that password",
+    // What the first use of the application brought up.
+    "The safe was saved, but no backup of it could be made first",
+    "No system tray was found, so closing the window quits Cipher. On GNOME this takes an extension for tray icons.",
+    "Cipher kept a backup of it from {date}. You can save a copy of the backup under a new name and open that, with the password the safe had then.\n\nIf the file may still be on its way from another device, cancel and try again later.",
+    "Save a Copy of the Backup?",
+    "_Open Another",
+    "Backup",
+    "No Backup Yet",
+    "One is made before the first save after unlocking",
+    "Backup from {date}",
+    "Kept in {folder}. It opens with the password the safe had then.",
+    "The Safe at this place is open in another window. Go back and choose another name.",
+    "That is where the safe itself goes. Choose another name for the copy.",
+    "The backup is not there anymore",
+    "Save a Copy\u{2026}",
+    "_Choose Another",
+    "Cannot create a Safe over an open one. Choose another name, or close that Safe first.",
+    "_Show Safe",
+    "Could not create new Safe: that folder is not there",
+    "That safe is open. Choose another name for the copy.",
+    "Could not save the copy. Try another folder.",
 ];
 
 /// Every literal passed to `gettext` is a msgid of the Python application, so
@@ -525,7 +557,7 @@ fn typed_settings(_app: &adw::Application) {
     assert!(settings::get_lock_on_session_lock());
     assert!(settings::get_lock_on_suspend());
     assert!(settings::get_first_start_screen());
-    assert!(!settings::get_save_automatically());
+    assert!(settings::get_save_automatically());
     assert_eq!(settings::get_database_lock_timeout(), 5);
     assert_eq!(settings::get_clear_clipboard(), 30);
     assert_eq!(settings::get_window_size(), (1050, 600));
@@ -545,9 +577,9 @@ fn typed_settings(_app: &adw::Application) {
     assert_eq!(settings::get_generator_separator(), "-");
     assert!(!settings::get_quick_unlock());
     assert!(!settings::get_fingerprint_quick_unlock());
-    assert!(!settings::get_browser_integration());
+    assert!(settings::get_browser_integration());
     assert!(!settings::get_autostart());
-    assert!(!settings::get_run_in_background());
+    assert!(settings::get_run_in_background());
     assert!(!settings::get_start_minimized());
     assert_eq!(settings::get_icon_color(), "pink");
     assert!(!settings::get_minimize_after_unlock());
@@ -601,6 +633,8 @@ fn settings_dialog_switches(app: &adw::Application) {
     let store = settings::settings();
 
     // Both depend on running in the background.
+    store.set_boolean("run-in-background", false).unwrap();
+    spin(50);
     for key in ["start-minimized", "minimize-after-unlock"] {
         assert!(!row_of(key).is_sensitive(), "{key}");
     }
@@ -1100,7 +1134,7 @@ fn new_safe(app: &adw::Application) {
     wait_until("the failure", || {
         labels(&window)
             .iter()
-            .any(|l| l == "Could not create new Safe")
+            .any(|l| l.starts_with("Could not create new Safe"))
     });
     assert_eq!(window.view(), View::Welcome);
 }
@@ -1314,7 +1348,11 @@ fn window_with_a_safe(app: &adw::Application) {
     safe.locked.set(false);
     window.open_database_in_window(Path::new("/safes/one.kdbx"));
     spin(100);
-    assert!(labels(&window).iter().any(|l| l == "Safe is already open"));
+    assert!(window.is_visible());
+    assert!(!window
+        .notifications()
+        .iter()
+        .any(|l| l.contains("already open")));
     window.open_database_in_window(Path::new("/safes/two.kdbx"));
     spin(100);
     assert_eq!(count(), 2);
@@ -1326,7 +1364,7 @@ fn window_with_a_safe(app: &adw::Application) {
     spin(500);
     assert!(labels(&window)
         .iter()
-        .any(|l| l == "Cannot create Safe: Safe is already open"));
+        .any(|l| l.starts_with("Cannot create a Safe over an open one")));
     assert_eq!(count(), 2);
     // Locked with unsaved changes: kept, another window.
     safe.locked.set(true);
@@ -1345,7 +1383,9 @@ fn window_with_a_safe(app: &adw::Application) {
     assert_eq!(window.unlock_page().unwrap().title(), "four.kdbx");
     assert_eq!(count(), 3);
 
-    // Hiding after unlocking needs running in the background.
+    // Hiding after unlocking needs running in the background, and a tray.
+    let _tray = tray_host();
+    settings::set_run_in_background(false);
     settings::set_minimize_after_unlock(true);
     window.set_view(View::UnlockedDatabase);
     spin(100);
@@ -1377,7 +1417,9 @@ fn closing_and_quitting(app: &adw::Application) {
     assert_eq!(open_window(app).default_size(), (700, 500));
     reset(app);
 
-    // Unsaved changes: ask, and close only when answered.
+    // Unsaved changes: ask, and close only when answered. That is for who does
+    // not have them saved by themselves.
+    settings::set_save_automatically(false);
     let window = open_window(app);
     let safe = FakeSafe::new(Path::new("/a"));
     safe.dirty.set(true);
@@ -1423,7 +1465,8 @@ fn closing_and_quitting(app: &adw::Application) {
     assert_eq!(count(), 0);
     reset(app);
 
-    // In the background, closing only hides.
+    // In the background, closing only hides, while there is a tray.
+    let _tray = tray_host();
     settings::set_run_in_background(true);
     settings::set_window_size(710, 510);
     let window = open_window(app);

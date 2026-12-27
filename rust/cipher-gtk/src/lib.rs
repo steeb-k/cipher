@@ -12,6 +12,7 @@ pub mod application;
 pub mod attachment_delete_dialog;
 pub mod attachment_warning_dialog;
 pub mod autostart;
+pub mod backup;
 pub mod browser;
 pub mod color_widget;
 pub mod config;

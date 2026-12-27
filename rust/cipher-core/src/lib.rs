@@ -19,6 +19,7 @@
 //! See `docs/storage.md`, `docs/model.md`, `docs/merge.md` and `docs/sync.md`.
 
 mod audit;
+mod backup;
 mod binaries;
 pub mod browser;
 mod code;
@@ -48,6 +49,7 @@ pub use audit::{
     password_score, password_strength, Audit, AuditOptions, BadRange, BreachCheck, BreachError,
     BreachHash, BreachSource, Strength, BREACH_RANGE_URL,
 };
+pub use backup::Backup;
 pub use code::{Otp, OtpAlgorithm, OtpError, OtpKind};
 pub use credentials::{Credentials, KeySource};
 pub use edit::{TimeField, Trashed};

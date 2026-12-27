@@ -58,6 +58,8 @@ pub(crate) struct State {
     pub quick_ready: bool,
     /// A job panicked, so that what it was for may not have been done.
     pub panicked: bool,
+    /// A save went ahead although the backup due before it could not be taken.
+    pub backup_failed: bool,
 }
 
 /// An entry opened for the user to fill in, not yet touched.
@@ -275,8 +277,13 @@ impl Worker {
         if !dirty {
             self.broken = None;
         }
+        let backup_failed = self.session.storage().take_backup_failure();
+        if let Some(err) = &backup_failed {
+            log::warn!("Could not back up the safe before saving: {err}");
+        }
         State {
             locked,
+            backup_failed: backup_failed.is_some(),
             dirty,
             problem: self
                 .session

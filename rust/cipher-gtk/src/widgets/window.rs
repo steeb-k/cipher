@@ -364,6 +364,52 @@ impl Window {
         }
     }
 
+    /// A toast with a button that leads on. Not by action name and target: the
+    /// toast's button takes the name first, which GTK warns about.
+    pub fn notify_with_button(
+        &self,
+        message: &str,
+        label: &str,
+        clicked: impl Fn(&Window) + 'static,
+    ) {
+        let toast = self.show_notification(message);
+        toast.set_button_label(Some(label));
+        let weak = self.downgrade();
+        toast.connect_button_clicked(move |_| {
+            if let Some(window) = weak.upgrade() {
+                clicked(&window);
+            }
+        });
+    }
+
+    /// The chooser gave something that is no file of this system.
+    fn say_no_path(&self, choose_again: fn(&Window)) {
+        self.notify_with_button(
+            &gettext("File does not have a valid path"),
+            &gettext("_Choose Another"),
+            choose_again,
+        );
+    }
+
+    /// Whether this window shows the unlock page of the safe at `path`.
+    pub fn is_asking_for(&self, path: &Path) -> bool {
+        self.view() == View::UnlockDatabase
+            && self
+                .unlock_page()
+                .and_then(|page| page.file()?.path())
+                .is_some_and(|asked| crate::safe::same_file(&asked, path))
+    }
+
+    /// Brings this window, with the safe it holds, to the front.
+    pub fn show_safe(&self) {
+        self.present();
+        if self.view() == View::UnlockDatabase {
+            if let Some(page) = self.unlock_page() {
+                page.grab_entry_focus();
+            }
+        }
+    }
+
     /// Reopens the last safe if so configured, else shows the welcome page.
     pub fn invoke_initial_screen(&self) {
         if config_manager::get_first_start_screen() {
@@ -375,7 +421,16 @@ impl Window {
             // Whether or not the file can be found right now: a synced folder
             // or a removable drive is often not there yet at session start.
             if !uri.is_empty() && recent {
-                if let Some(path) = gio::File::for_uri(&uri).path() {
+                // Not in a second window, which could not unlock it.
+                let elsewhere = |path: &Path| {
+                    self.application().is_some_and(|app| {
+                        crate::application::window_holding(&app, path, Some(self)).is_some()
+                    })
+                };
+                if let Some(path) = gio::File::for_uri(&uri)
+                    .path()
+                    .filter(|path| !elsewhere(path))
+                {
                     log::debug!("Opening last opened database: {}", path.display());
                     self.start_database_opening_routine(&path);
                     return;
@@ -402,7 +457,7 @@ impl Window {
                 }
                 None => {
                     log::error!("File does not have a path, is in a virtual file system?");
-                    self.send_notification(&gettext("File does not have a valid path"));
+                    self.say_no_path(Window::choose_database);
                 }
             },
         }
@@ -419,8 +474,25 @@ impl Window {
     /// `_open_database_in_window`: a window with a safe keeps it unless that
     /// loses nothing.
     pub fn open_database_in_window(&self, path: &Path) {
+        // Open somewhere else: that is where to go. Unless it is open here, and
+        // the other is only a page asking for it.
+        let here = self
+            .unlocked_safe()
+            .is_some_and(|safe| crate::safe::same_file(&safe.path(), path));
+        if let Some(other) = self
+            .application()
+            .filter(|_| !here)
+            .and_then(|app| crate::application::window_holding(&app, path, Some(self)))
+        {
+            other.show_safe();
+            return;
+        }
         let Some(safe) = self.unlocked_safe() else {
-            self.start_database_opening_routine(path);
+            if self.is_asking_for(path) {
+                self.show_safe();
+            } else {
+                self.start_database_opening_routine(path);
+            }
             return;
         };
         if safe.is_locked() && safe.is_busy() {
@@ -429,13 +501,14 @@ impl Window {
             safe.when_idle(Box::new(move || window.open_database_in_window(&path)));
             return;
         }
-        let is_current = safe.path() == path;
+        let is_current = crate::safe::same_file(&safe.path(), path);
 
         if safe.is_locked() {
             if safe.is_dirty() && !is_current {
                 self.open_in_new_window(path);
             } else if is_current {
                 self.set_view(View::UnlockDatabase);
+                self.show_safe();
             } else {
                 if config_manager::get_save_automatically() {
                     safe.auto_save();
@@ -447,7 +520,7 @@ impl Window {
         } else if !is_current {
             self.open_in_new_window(path);
         } else {
-            self.send_notification(&gettext("Safe is already open"));
+            self.show_safe();
         }
     }
 
@@ -475,7 +548,7 @@ impl Window {
         match file.path() {
             Some(path) => self.create_database_in_window(&path),
             // Python fails with a traceback here.
-            None => self.send_notification(&gettext("File does not have a valid path")),
+            None => self.say_no_path(Window::choose_new_database),
         }
     }
 
@@ -485,7 +558,14 @@ impl Window {
             return;
         };
         if crate::application::is_safe_open(&app, path) {
-            self.send_notification(&gettext("Cannot create Safe: Safe is already open"));
+            let open = path.to_owned();
+            self.notify_with_button(
+                &gettext(
+                    "Cannot create a Safe over an open one. Choose another name, or close that Safe first.",
+                ),
+                &gettext("_Show Safe"),
+                move |window| window.open_database_in_window(&open),
+            );
             return;
         }
         let Some(safe) = self.unlocked_safe() else {
@@ -517,7 +597,11 @@ impl Window {
         if !path.parent().is_some_and(Path::is_dir) {
             log::error!("No directory for {}", path.display());
             self.invoke_initial_screen();
-            self.send_notification(&gettext("Could not create new Safe"));
+            self.notify_with_button(
+                &gettext("Could not create new Safe: that folder is not there"),
+                &gettext("_Choose Another"),
+                Window::choose_new_database,
+            );
             return;
         }
         let page = CreateDatabase::new(path);
@@ -574,7 +658,8 @@ impl Window {
     /// `do_close_request`; true keeps the window.
     fn handle_close_request(&self) -> bool {
         let quitting = self.imp().quitting.get();
-        if !quitting && config_manager::get_run_in_background() {
+        // Without a tray to come back from, closing is closing.
+        if !quitting && crate::tray::can_hide() {
             // Hide rather than close, so a browser extension keeps being
             // served. Nothing needs saving: the process stays.
             self.save_window_size();
@@ -759,8 +844,8 @@ impl Window {
         if !config_manager::get_minimize_after_unlock() {
             return;
         }
-        if !config_manager::get_run_in_background() {
-            log::debug!("Not minimizing after unlock: not running in the background");
+        if !crate::tray::can_hide() {
+            log::debug!("Not minimizing after unlock: there is no tray to come back from");
             return;
         }
         // Deferred so that the stack finishes switching first.

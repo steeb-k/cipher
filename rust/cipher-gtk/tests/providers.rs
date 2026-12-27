@@ -692,7 +692,9 @@ fn quit_at_questions(app: &adw::Application) {
     assert_eq!(copies(&path), before);
     reset(app);
 
-    // Whether to save it back.
+    // Whether to save it back. The questions about saving are those of
+    // somebody who does not have it done by itself.
+    settings::set_save_automatically(false);
     let (path, _, window) = opened_from_copy(app, "quit-save-back");
     let before = copies(&path);
     app.activate_action("quit", None);
@@ -703,6 +705,7 @@ fn quit_at_questions(app: &adw::Application) {
     assert!(!path.exists());
     assert_eq!(copies(&path), before);
     reset(app);
+    settings::set_save_automatically(false);
     let window = start(app, &path, PASSWORD);
     alert(&window, RECOVERY_DIALOG);
     respond(&window, "open");
@@ -716,6 +719,7 @@ fn quit_at_questions(app: &adw::Application) {
     wait_until("the window to close", || !window.is_visible());
     assert_eq!(entry_titles(&path), ["Mail", "Set aside"]);
     reset(app);
+    settings::set_save_automatically(false);
 
     // The password of a copy.
     let path = with_copy("quit-unmerged", "the old one");

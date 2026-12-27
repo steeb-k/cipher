@@ -148,9 +148,11 @@ fn start() {
         Err(error) => {
             log::error!("Could not start the browser server: {error}");
             let message = if error.kind() == std::io::ErrorKind::AddrInUse {
-                gettext("Another instance of Cipher is already serving browsers")
+                gettext(
+                    "Another instance of Cipher is already serving browsers. Quit it, then switch this on again.",
+                )
             } else {
-                gettext("Browser integration could not be started")
+                gettext("Browser integration could not be started. Switch this on to try again.")
             };
             FAILURE.set(Some(message));
             return;

@@ -14,6 +14,7 @@ use crate::browser::service;
 use crate::config;
 use crate::config_manager;
 use crate::password_generator_dialog::PasswordGeneratorDialog;
+use crate::safe::SafeSession;
 use crate::widgets::window::Window;
 use crate::{autostart, fingerprint, sleep, tray};
 
@@ -257,10 +258,60 @@ pub fn new_window(app: &impl IsA<gtk::Application>) -> Window {
 
 /// Whether some window has the safe at `path` unlocked or locked.
 pub fn is_safe_open(app: &impl IsA<gtk::Application>, path: &Path) -> bool {
-    windows(app)
-        .iter()
-        .filter_map(Window::unlocked_safe)
-        .any(|safe| crate::safe::same_file(&safe.path(), path))
+    window_with_safe(app, path, None).is_some()
+}
+
+/// The window, other than `except`, that has the safe at `path` unlocked or
+/// locked.
+pub fn window_with_safe(
+    app: &impl IsA<gtk::Application>,
+    path: &Path,
+    except: Option<&Window>,
+) -> Option<Window> {
+    windows(app).into_iter().find(|window| {
+        Some(window) != except
+            && window
+                .unlocked_safe()
+                .is_some_and(|safe| crate::safe::same_file(&safe.path(), path))
+    })
+}
+
+/// The same, or else one that is asking for that safe's password.
+pub fn window_holding(
+    app: &impl IsA<gtk::Application>,
+    path: &Path,
+    except: Option<&Window>,
+) -> Option<Window> {
+    window_with_safe(app, path, except).or_else(|| {
+        windows(app)
+            .into_iter()
+            .find(|window| Some(window) != except && window.is_asking_for(path))
+    })
+}
+
+/// A save of this safe went ahead without its backup: say so, once.
+pub fn warn_of_missing_backup(session: &SafeSession) {
+    let Some(app) = gio::Application::default().and_downcast::<adw::Application>() else {
+        return;
+    };
+    let window = windows(&app).into_iter().find(|window| {
+        window
+            .unlocked_safe()
+            .and_then(|safe| safe.session())
+            .as_ref()
+            == Some(session)
+    });
+    let Some(window) = window else {
+        return;
+    };
+    let toast = window.show_notification(&gettext(
+        "The safe was saved, but no backup of it could be made first",
+    ));
+    toast.set_timeout(15);
+    if !session.is_locked() {
+        toast.set_button_label(Some(&gettext("Save a _Copy…")));
+        toast.set_action_name(Some("win.db.save_copy"));
+    }
 }
 
 fn save_before_exit(app: &adw::Application) {
@@ -320,10 +371,64 @@ fn activate(app: &adw::Application) {
     // background there would be nothing to bring the window back with.
     if config_manager::get_start_minimized() && config_manager::get_run_in_background() {
         log::debug!("Starting minimized to the tray");
+        if !tray::has_host() {
+            show_unless_a_tray_comes(&window, TRAY_WAIT);
+        }
         return;
     }
 
     window.present();
+}
+
+/// At the start of a session the panel may come after the application.
+const TRAY_WAIT: u32 = 10;
+
+/// Shows a window that was to wait in the tray, if after `seconds` there is no
+/// tray for it to wait in.
+fn show_unless_a_tray_comes(window: &Window, seconds: u32) {
+    let weak = window.downgrade();
+    let mut left = seconds;
+    glib::timeout_add_seconds_local(1, move || {
+        let Some(window) = weak.upgrade().filter(|window| !window.is_visible()) else {
+            return glib::ControlFlow::Break;
+        };
+        if tray::has_host() {
+            return glib::ControlFlow::Break;
+        }
+        left -= 1;
+        if left > 0 {
+            return glib::ControlFlow::Continue;
+        }
+        log::info!("No system tray to wait in; showing the window");
+        window.present();
+        glib::ControlFlow::Break
+    });
+}
+
+/// The tray went away, perhaps only to start again. A window that was hidden
+/// in it could not be brought back.
+pub fn on_tray_gone() {
+    let Some(app) = gio::Application::default().and_downcast::<adw::Application>() else {
+        return;
+    };
+    for window in windows(&app) {
+        if !window.is_visible() {
+            show_unless_a_tray_comes(&window, TRAY_WAIT);
+        }
+    }
+}
+
+/// Without running in the background there is no icon anymore to bring a hidden
+/// window back with.
+pub fn show_hidden_windows() {
+    let Some(app) = gio::Application::default().and_downcast::<adw::Application>() else {
+        return;
+    };
+    for window in windows(&app) {
+        if !window.is_visible() {
+            window.present();
+        }
+    }
 }
 
 /// `do_open`.
@@ -339,8 +444,8 @@ fn open(app: &adw::Application, files: &[gio::File]) {
             log::error!("Error: File {} does not exist", path.display());
         }
 
-        if is_safe_open(app, &path) {
-            log::error!("Error: Safe {} is already open", path.display());
+        if let Some(window) = window_holding(app, &path, None) {
+            window.show_safe();
         } else {
             let window = new_window(app);
             window.present();

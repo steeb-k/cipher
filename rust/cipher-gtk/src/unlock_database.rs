@@ -412,24 +412,12 @@ impl UnlockDatabase {
         if !imp.unlock_button.is_sensitive() {
             return;
         }
-        let open_elsewhere = window.application().is_some_and(|app| {
-            crate::application::windows(&app)
-                .iter()
-                .filter(|other| **other != window)
-                .filter_map(crate::widgets::window::Window::unlocked_safe)
-                .any(|safe| crate::safe::same_file(&safe.path(), &path))
-        });
-        if open_elsewhere {
-            imp.password_entry.set_text("");
-            window.send_notification(
-                &gettext("Safe {path} is already open").replace("{path}", &path.to_string_lossy()),
-            );
-            return;
-        }
-
         // A safe that was locked here goes on with the same session, which may
         // hold changes that could not be saved.
         let kept = self.kept_session();
+        if kept.is_none() && self.leave_for_open_safe(&window, &path) {
+            return;
+        }
         // Every click uses up the one quick attempt.
         let quick = way == Way::Entered && self.quick_unlock_offered();
         let session = kept.unwrap_or_else(|| SafeSession::new(&path));
@@ -467,6 +455,9 @@ impl UnlockDatabase {
                     return;
                 }
                 page.set_busy(false);
+                if result.is_ok() && page.go_where_it_is_open(&window, &session, &path) {
+                    return;
+                }
                 match result {
                     Ok(_) if crate::sleep::locks() != locks => page.stay_locked(&session),
                     Ok(info) => page.on_unlocked(&window, &session, &path, &info, false),
@@ -537,6 +528,9 @@ impl UnlockDatabase {
                 return;
             };
             page.set_busy(false);
+            if result.is_ok() && page.go_where_it_is_open(&window, &session, &path) {
+                return;
+            }
             match result {
                 Ok(_) if crate::sleep::locks() != locks => page.stay_locked(&session),
                 Ok((copy, info)) => {
@@ -565,9 +559,41 @@ impl UnlockDatabase {
                         page.offer_recovery(&session, key, missing).await;
                     }
                 }
-                Err(err) => page.on_copy_failed(&window, &copies, &err),
+                Err(err) => {
+                    page.on_copy_failed(&window, &copies, &err);
+                    // Of no use with any password: the backup may be.
+                    if !matches!(err, UnlockError::Open(OpenError::WrongCredentials)) {
+                        page.offer_backup(&session, !path.exists()).await;
+                    }
+                }
             }
         });
+    }
+
+    /// The safe was opened in another window meanwhile: go there, as this page
+    /// has nothing left to do.
+    fn leave_for_open_safe(&self, window: &Window, path: &Path) -> bool {
+        let elsewhere = window
+            .application()
+            .and_then(|app| crate::application::window_with_safe(&app, path, Some(window)));
+        let Some(other) = elsewhere else {
+            return false;
+        };
+        self.imp().password_entry.set_text("");
+        window.set_view(View::Welcome);
+        other.show_safe();
+        true
+    }
+
+    /// The same once it is open here too, both having been asked for at one
+    /// time. Two sessions would take turns writing the file.
+    fn go_where_it_is_open(&self, window: &Window, session: &SafeSession, path: &Path) -> bool {
+        let kept = self.kept_session().as_ref() == Some(session);
+        if kept || !self.leave_for_open_safe(window, path) {
+            return false;
+        }
+        drop(session.lock());
+        true
     }
 
     /// The machine went to sleep, or its screen was locked, while the safe was
@@ -589,6 +615,7 @@ impl UnlockDatabase {
     async fn offer_recovery(&self, session: &SafeSession, key: Key, missing: bool) {
         let copies = session.recovery_copies().await.unwrap_or_default();
         let Some(newest) = copies.first() else {
+            self.offer_backup(session, missing).await;
             return;
         };
         let trouble = if missing {
@@ -620,6 +647,45 @@ impl UnlockDatabase {
             .password_entry
             .set_text(key.password.as_ref().map_or("", |text| text.as_str()));
         self.unlock();
+    }
+
+    /// With nothing set aside, there may still be the backup taken before the
+    /// last saves. Only a copy of it is handed out.
+    async fn offer_backup(&self, session: &SafeSession, missing: bool) {
+        let Some(Some(backup)) = session.backup().await else {
+            return;
+        };
+        let trouble = if missing {
+            gettext("The safe\u{2019}s file cannot be found.")
+        } else {
+            gettext("The safe\u{2019}s file is damaged.")
+        };
+        let offer = gettext(
+            "Cipher kept a backup of it from {date}. You can save a copy of the backup under a new name and open that, with the password the safe had then.\n\nIf the file may still be on its way from another device, cancel and try again later.",
+        )
+        .replace("{date}", &crate::backup::date(backup.written));
+        let dialog = adw::AlertDialog::new(
+            Some(&gettext("Save a Copy of the Backup?")),
+            Some(&format!("{trouble} {offer}")),
+        );
+        dialog.set_widget_name(BACKUP_DIALOG);
+        dialog.add_response("cancel", &gettext("_Cancel"));
+        dialog.add_response("copy", &gettext("Save a _Copy…"));
+        dialog.set_response_appearance("copy", adw::ResponseAppearance::Suggested);
+        dialog.set_default_response(Some("cancel"));
+        dialog.set_close_response("cancel");
+        if dialog.choose_future(Some(self)).await != "copy" {
+            return;
+        }
+        let Some(window) = self.imp().window.upgrade() else {
+            return;
+        };
+        let weak = window.downgrade();
+        crate::backup::choose_and_save(&window, session, move |message| {
+            if let Some(window) = weak.upgrade() {
+                window.send_notification(message);
+            }
+        });
     }
 
     fn on_copy_failed(&self, window: &Window, copies: &[CopyInfo], err: &UnlockError) {
@@ -668,7 +734,21 @@ impl UnlockDatabase {
             OpenError::Unsupported(_) => gettext("This file is not a safe that Cipher can open"),
             _ => gettext("Failed to unlock Safe"),
         };
-        window.send_notification(&message);
+        // Nothing that is typed here helps with these.
+        if matches!(
+            err,
+            OpenError::NotFound | OpenError::Damaged(_) | OpenError::Unsupported(_)
+        ) {
+            window.notify_with_button(&message, &gettext("_Open Another"), |window| {
+                if let Err(err) =
+                    WidgetExt::activate_action(window, "win.open_database", Some(&"".to_variant()))
+                {
+                    log::error!("{err}");
+                }
+            });
+        } else {
+            window.send_notification(&message);
+        }
         if *err == OpenError::WrongCredentials {
             imp.password_entry.add_css_class("error");
             imp.password_entry.set_text("");
@@ -745,6 +825,7 @@ enum Way {
 }
 
 pub const RECOVERY_DIALOG: &str = "recovery-copy";
+pub const BACKUP_DIALOG: &str = "safe-backup-offer";
 pub const SAVE_BACK_DIALOG: &str = "save-recovery-copy";
 pub const UNMERGED_DIALOG: &str = "unmerged-copy";
 

@@ -71,6 +71,7 @@ struct Tray {
     objects: Vec<gio::RegistrationId>,
     owner: Option<gio::OwnerId>,
     watch: Option<gio::WatcherId>,
+    host_gone: Option<gio::SignalSubscription>,
 }
 
 thread_local! {
@@ -83,12 +84,53 @@ pub fn is_published() -> bool {
     TRAY.with_borrow(Option::is_some)
 }
 
+/// Whether something shows tray icons right now. Without it a hidden window has
+/// nothing to bring it back with, as on a GNOME without an extension for it.
+pub fn has_host() -> bool {
+    let Ok(connection) = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE) else {
+        return false;
+    };
+    let answer = connection.call_sync(
+        Some(WATCHER_NAME),
+        WATCHER_PATH,
+        "org.freedesktop.DBus.Properties",
+        "Get",
+        Some(&(WATCHER_NAME, "IsStatusNotifierHostRegistered").to_variant()),
+        None,
+        gio::DBusCallFlags::NO_AUTO_START,
+        1000,
+        gio::Cancellable::NONE,
+    );
+    match answer {
+        Ok(reply) => reply.child_value(0).as_variant().and_then(|v| v.get()) != Some(false),
+        // A watcher that is there and does not know the question has a host:
+        // that is what it is for. Anything else, such as a sandbox that does
+        // not let it be asked, is no tray.
+        Err(err) => {
+            let unknown = [
+                "org.freedesktop.DBus.Error.UnknownProperty",
+                "org.freedesktop.DBus.Error.UnknownInterface",
+                "org.freedesktop.DBus.Error.UnknownMethod",
+                "org.freedesktop.DBus.Error.InvalidArgs",
+            ];
+            gio::DBusError::remote_error(&err).is_some_and(|name| unknown.contains(&name.as_str()))
+        }
+    }
+}
+
+/// Whether a window may be hidden: the application is to stay, and the icon
+/// that brings the window back is there to be seen.
+pub fn can_hide() -> bool {
+    config_manager::get_run_in_background() && is_published() && has_host()
+}
+
 /// Follow run-in-background.
 pub fn apply_setting() {
     if config_manager::get_run_in_background() {
         start();
     } else {
         stop();
+        crate::application::show_hidden_windows();
     }
 }
 
@@ -109,6 +151,7 @@ fn start() {
         objects: Vec::new(),
         owner: None,
         watch: None,
+        host_gone: None,
     };
     match export_item(&connection) {
         Ok(id) => tray.objects.push(id),
@@ -145,7 +188,21 @@ fn start() {
         WATCHER_NAME,
         gio::BusNameWatcherFlags::NONE,
         move |connection, _, _| register(&connection, &name),
-        |_, _| {},
+        |_, _| crate::application::on_tray_gone(),
+    ));
+    // The watcher can outlive what shows the icons, as that of Plasma does.
+    tray.host_gone = Some(connection.subscribe_to_signal(
+        Some(WATCHER_NAME),
+        Some(WATCHER_NAME),
+        Some("StatusNotifierHostUnregistered"),
+        Some(WATCHER_PATH),
+        None,
+        gio::DBusSignalFlags::NONE,
+        |_| {
+            if !has_host() {
+                crate::application::on_tray_gone();
+            }
+        },
     ));
     TRAY.set(Some(tray));
 }
@@ -173,6 +230,7 @@ pub fn stop() {
     let Some(mut tray) = TRAY.take() else {
         return;
     };
+    tray.host_gone.take();
     if let Some(watch) = tray.watch.take() {
         gio::bus_unwatch_name(watch);
     }

@@ -871,6 +871,10 @@ fn refused_to_write(app: &adw::Application) {
 
 /// The socket of an instance that is running stays with it.
 fn second_instance(app: &adw::Application) {
+    // On by default, so this instance is serving already: the other one is to
+    // have come first.
+    settings::set_browser_integration(false);
+    wait_until("the end", || !service::is_running());
     let socket = service::socket_path();
     let directory = socket.parent().unwrap();
     std::fs::create_dir_all(directory).unwrap();
@@ -893,7 +897,7 @@ fn second_instance(app: &adw::Application) {
     assert!(!switch.is_active());
     assert_eq!(
         switch.subtitle().as_deref(),
-        Some("Another instance of Cipher is already serving browsers")
+        Some("Another instance of Cipher is already serving browsers. Quit it, then switch this on again.")
     );
     dialog.force_close();
     settings::set_browser_integration(false);

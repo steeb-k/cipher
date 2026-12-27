@@ -357,7 +357,8 @@ fn two_names(app: &adw::Application) {
     second.start_database_opening_routine(&link);
     try_password(&second, PASSWORD);
     spin(500);
-    assert_eq!(second.view(), View::UnlockDatabase, "opened twice");
+    // Sent to the window that has it, and this page is left.
+    assert_eq!(second.view(), View::Welcome, "opened twice");
     let third = open_window(app);
     third.create_database_in_window(&link);
     assert_ne!(third.view(), View::CreateDatabase, "about to be replaced");

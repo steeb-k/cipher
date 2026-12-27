@@ -206,6 +206,17 @@ impl CreateDatabase {
         }
         let password = zeroize::Zeroizing::new(password.to_string());
         self.close_banner();
+        // Opened in another window since this page was shown.
+        let open = self
+            .window()
+            .and_then(|window| window.application())
+            .is_some_and(|app| crate::application::is_safe_open(&app, &self.path()));
+        if open {
+            self.show_banner(&gettext(
+                "The Safe at this place is open in another window. Go back and choose another name.",
+            ));
+            return;
+        }
         imp.stack.set_sensitive(false);
         let Some(rows) = self.rows() else {
             return;

@@ -12,9 +12,10 @@ use std::sync::{mpsc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cipher_core::{
-    Audit, AuditOptions, BreachCheck, ChangeError, CreateError, ExitOutcome, ExternalChanges,
-    FileStorage, Kdf, MergeResult, NewSafeOptions, OpenError, OuterCipher, Problem, ProblemKind,
-    Report, Safe, Session, Status, Storage as _, Uuid, Version as KdbxVersion,
+    Audit, AuditOptions, Backup, BreachCheck, ChangeError, CreateError, ExitOutcome,
+    ExternalChanges, FileStorage, Kdf, MergeResult, NewSafeOptions, OpenError, OuterCipher,
+    Problem, ProblemKind, Report, Safe, Session, Status, Storage as _, Uuid,
+    Version as KdbxVersion,
 };
 use futures_channel::{mpsc as async_mpsc, oneshot};
 use futures_util::StreamExt;
@@ -212,6 +213,19 @@ pub fn cache_dir() -> PathBuf {
     glib::user_cache_dir().join(crate::config::GETTEXT_PACKAGE)
 }
 
+/// Where the backups taken before the first save go. See `FileStorage`.
+pub fn backup_dir() -> PathBuf {
+    data_dir().join("backups")
+}
+
+/// The local time, as the name of a backup has it.
+fn backup_stamp() -> String {
+    glib::DateTime::now_local()
+        .and_then(|time| time.format("%Y-%m-%d %H-%M-%S"))
+        .map(String::from)
+        .unwrap_or_default()
+}
+
 /// Where the Python application set aside what it could not save at exit.
 pub fn legacy_recovery_path(path: &Path) -> PathBuf {
     let digest = glib::compute_checksum_for_data(
@@ -303,6 +317,7 @@ mod imp {
                         .param_types([glib::BoxedAnyObject::static_type()])
                         .build(),
                     Signal::builder("panicked").build(),
+                    Signal::builder("backup-failed").build(),
                 ]
             })
         }
@@ -330,6 +345,8 @@ impl SafeSession {
             imp.link.set(Arc::new(Link { jobs })).is_ok(),
             "a new object has no worker"
         );
+
+        session.connect_backup_failed(crate::application::warn_of_missing_backup);
 
         // The tray icon says whether something is unlocked.
         session.connect_notify_local(Some("locked"), |_, _| crate::tray::refresh());
@@ -411,6 +428,14 @@ impl SafeSession {
         })
     }
 
+    /// Emitted when a save went ahead without the backup that was due.
+    pub fn connect_backup_failed(&self, callback: impl Fn(&Self) + 'static) {
+        self.connect_local("backup-failed", false, move |values| {
+            callback(&values[0].get::<Self>().ok()?);
+            None
+        });
+    }
+
     /// Nothing can be saved anymore, and nothing may look as if it were.
     fn thread_is_gone(&self) {
         log::error!("The safe's thread is gone");
@@ -462,6 +487,9 @@ impl SafeSession {
         imp.state_dirty.set(state.dirty);
         imp.state_problem.replace(state.problem);
         imp.quick_ready.set(state.quick_ready);
+        if state.backup_failed {
+            self.emit_by_name::<()>("backup-failed", &[]);
+        }
 
         let changes = state
             .snapshot
@@ -785,9 +813,14 @@ impl SafeSession {
     /// Write over whatever the file holds now.
     pub fn overwrite(&self) -> impl Future<Output = Option<Status>> {
         self.send(Pending::Other, |worker| {
-            let report = worker.without_draft(|worker| worker.session.overwrite());
-            worker.note(&report);
-            report.status
+            worker.without_draft(|worker| {
+                let report = worker.session.save();
+                worker.note(&report);
+                match report.status {
+                    Status::Written | Status::Locked => report.status,
+                    status => worker.overwrite_after(&status),
+                }
+            })
         })
     }
 
@@ -810,9 +843,7 @@ impl SafeSession {
                 if !damaged {
                     return report.status;
                 }
-                let report = worker.session.overwrite();
-                worker.note(&report);
-                report.status
+                worker.overwrite_after(&report.status)
             })
         })
     }
@@ -887,6 +918,21 @@ impl SafeSession {
                 )
                 .map(|_| ())
                 .map_err(|err| err.to_string())
+        })
+    }
+
+    /// The backup taken of the safe's file, if there is one. Can be asked for
+    /// while locked.
+    pub fn backup(&self) -> impl Future<Output = Option<Option<Backup>>> {
+        self.send(Pending::Other, |worker| {
+            worker
+                .session
+                .storage()
+                .latest_backup(&backup_dir())
+                .unwrap_or_else(|err| {
+                    log::warn!("Could not look for a backup: {err}");
+                    None
+                })
         })
     }
 
@@ -1077,6 +1123,10 @@ impl Worker {
         self.key = Some(key);
         self.remembered = None;
         self.changed = true;
+        // Before anything can be written.
+        self.session
+            .storage()
+            .arm_backup(backup_dir(), backup_stamp);
 
         if let Some(backup) = backup {
             if let Err(err) = back_up(&self.path, &backup) {
@@ -1152,6 +1202,11 @@ impl Worker {
                     self.key = Some(key);
                     self.remembered = None;
                     self.changed = true;
+                    // For a file that is good again by the time of a save. What
+                    // does not open is never backed up: see `overwrite_after`.
+                    self.session
+                        .storage()
+                        .arm_backup(backup_dir(), backup_stamp);
                     let mut recovered = true;
                     let unmerged = self.take_up_copies(unlocked.unmerged, &seed, &mut recovered);
                     let info = UnlockInfo {
@@ -1264,6 +1319,23 @@ impl Worker {
             }
             Err(err) => Err(err.into()),
         }
+    }
+
+    /// Write over the file after a save ended with `status`. A file that cannot
+    /// be used is set aside by that, and is not to take the place of the backup
+    /// of a good one.
+    fn overwrite_after(&mut self, status: &Status) -> Status {
+        if let Status::Failed(problem) = status {
+            if matches!(
+                problem.kind,
+                ProblemKind::Unreadable(_) | ProblemKind::Unmergeable(_) | ProblemKind::SeedChanged
+            ) {
+                self.session.storage().disarm_backup();
+            }
+        }
+        let report = self.session.overwrite();
+        self.note(&report);
+        report.status
     }
 
     fn end(&mut self) -> Option<ExitOutcome> {

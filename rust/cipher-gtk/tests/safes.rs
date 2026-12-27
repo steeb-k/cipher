@@ -1092,6 +1092,7 @@ fn session_without_widgets(_app: &adw::Application) {
 }
 
 fn quit_asks(app: &adw::Application) {
+    settings::set_save_automatically(false);
     let path = safe_in("asks", one_entry);
     let (window, database) = open(app, &path);
     let id = item(&database, "Mail").id;

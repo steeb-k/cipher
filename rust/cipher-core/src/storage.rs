@@ -11,6 +11,8 @@ use std::time::{Duration, SystemTime};
 
 use sha2::{Digest as _, Sha256};
 
+use crate::backup::Backups;
+
 /// What tells one version of a file from another without reading it: a size
 /// and times, an entity tag, a document version. Equal signatures are taken to
 /// mean an unchanged file only when polling; before writing, the contents are
@@ -151,6 +153,8 @@ impl<T: Storage + ?Sized> Storage for Arc<T> {
 pub struct FileStorage {
     path: PathBuf,
     copies: Option<PathBuf>,
+    /// See `backup.rs`.
+    pub(crate) backups: Backups,
 }
 
 /// As many links as Linux follows.
@@ -166,7 +170,7 @@ const ABANDONED: Duration = Duration::from_secs(60);
 /// The same for one that may still be being written, over a slow network.
 const GIVEN_UP: Duration = Duration::from_secs(24 * 60 * 60);
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
@@ -181,13 +185,13 @@ fn random_hex() -> io::Result<String> {
 }
 
 #[cfg(unix)]
-fn path_bytes(path: &std::ffi::OsStr) -> Vec<u8> {
+pub(crate) fn path_bytes(path: &std::ffi::OsStr) -> Vec<u8> {
     use std::os::unix::ffi::OsStrExt;
     path.as_bytes().to_vec()
 }
 
 #[cfg(not(unix))]
-fn path_bytes(path: &std::ffi::OsStr) -> Vec<u8> {
+pub(crate) fn path_bytes(path: &std::ffi::OsStr) -> Vec<u8> {
     path.to_string_lossy().into_owned().into_bytes()
 }
 
@@ -221,8 +225,22 @@ fn directory_of(path: &Path) -> &Path {
     }
 }
 
+/// The file's name without its extension, short enough to add to.
+pub(crate) fn short_stem(target: &Path) -> String {
+    let mut stem = target
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut end = stem.len().min(LONGEST_STEM);
+    while !stem.is_char_boundary(end) {
+        end -= 1;
+    }
+    stem.truncate(end);
+    stem
+}
+
 /// Only regular files are read: opening a pipe would wait for a writer.
-fn read_file(path: &Path) -> io::Result<Vec<u8>> {
+pub(crate) fn read_file(path: &Path) -> io::Result<Vec<u8>> {
     if !fs::metadata(path)?.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -233,7 +251,7 @@ fn read_file(path: &Path) -> io::Result<Vec<u8>> {
 }
 
 #[cfg(unix)]
-fn sync_directory(directory: &Path) -> io::Result<()> {
+pub(crate) fn sync_directory(directory: &Path) -> io::Result<()> {
     match File::open(directory)?.sync_all() {
         // Some file systems have no such operation.
         Err(error)
@@ -249,7 +267,7 @@ fn sync_directory(directory: &Path) -> io::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn sync_directory(_directory: &Path) -> io::Result<()> {
+pub(crate) fn sync_directory(_directory: &Path) -> io::Result<()> {
     Ok(())
 }
 
@@ -354,7 +372,7 @@ fn write_temporary(
 }
 
 /// Write a copy as a whole.
-fn write_copy_to(path: &Path, contents: &[u8]) -> io::Result<()> {
+pub(crate) fn write_copy_to(path: &Path, contents: &[u8]) -> io::Result<()> {
     let directory = directory_of(path);
     let name = format!(".cipher-{}-{}.part.tmp", tag(path), random_hex()?);
     let mut temporary = write_temporary(directory.join(name), contents, None)?;
@@ -366,7 +384,7 @@ fn write_copy_to(path: &Path, contents: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 thread_local! {
     /// Run between the last check and the replacing.
-    static LAST_MOMENT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+    pub(crate) static LAST_MOMENT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
 
     /// Act like a file system that cannot exchange files.
@@ -378,6 +396,7 @@ impl FileStorage {
         Self {
             path: path.into(),
             copies: None,
+            backups: Backups::default(),
         }
     }
 
@@ -394,6 +413,7 @@ impl FileStorage {
         Self {
             copies: Some(directory.into().join(own)),
             path,
+            backups: Backups::default(),
         }
     }
 
@@ -409,7 +429,7 @@ impl FileStorage {
 
     /// The file that is read and written: the path with its links followed,
     /// whether or not there is a file at the end.
-    fn target(&self) -> io::Result<PathBuf> {
+    pub(crate) fn target(&self) -> io::Result<PathBuf> {
         let mut path = self.path.clone();
         for _ in 0..MOST_LINKS {
             match fs::symlink_metadata(&path) {
@@ -432,12 +452,7 @@ impl FileStorage {
             part.map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default()
         };
-        let mut stem = part(target.file_stem());
-        let mut end = stem.len().min(LONGEST_STEM);
-        while !stem.is_char_boundary(end) {
-            end -= 1;
-        }
-        stem.truncate(end);
+        let stem = short_stem(&target);
         let extension = match part(target.extension()) {
             extension if extension.is_empty() || extension.len() > 16 => String::new(),
             extension => format!(".{extension}"),
@@ -514,70 +529,8 @@ impl FileStorage {
         Ok(name)
     }
 
-    fn holds(target: &Path, expected: Option<&Digest>) -> io::Result<bool> {
-        match read_file(target) {
-            Ok(now) => Ok(Some(&digest(&now)) == expected),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(expected.is_none()),
-            Err(error) => Err(error),
-        }
-    }
-}
-
-/// Whether nothing has happened to a file for this long. Goes by the change
-/// time, which a rename sets and nobody can set back.
-fn is_older(found: &fs::Metadata, age: Duration) -> bool {
-    #[cfg(unix)]
-    let changed = {
-        use std::os::unix::fs::MetadataExt;
-        u64::try_from(found.ctime())
-            .ok()
-            .map(|seconds| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds))
-    };
-    #[cfg(not(unix))]
-    let changed = found.modified().ok();
-    changed
-        .and_then(|changed| SystemTime::now().duration_since(changed).ok())
-        .is_some_and(|since| since > age)
-}
-
-impl Storage for FileStorage {
-    fn read(&self) -> io::Result<Vec<u8>> {
-        read_file(&self.target()?)
-    }
-
-    fn signature(&self) -> io::Result<Signature> {
-        let found = fs::metadata(self.target()?)?;
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&found.len().to_le_bytes());
-        #[cfg(unix)]
-        {
-            // The inode changes when a file is replaced, and the change time
-            // cannot be set back, so that a program that restores the
-            // modification time is noticed too.
-            use std::os::unix::fs::MetadataExt;
-            for part in [found.dev(), found.ino()] {
-                bytes.extend_from_slice(&part.to_le_bytes());
-            }
-            for part in [
-                found.mtime(),
-                found.mtime_nsec(),
-                found.ctime(),
-                found.ctime_nsec(),
-            ] {
-                bytes.extend_from_slice(&part.to_le_bytes());
-            }
-        }
-        #[cfg(not(unix))]
-        if let Ok(Ok(since)) = found
-            .modified()
-            .map(|time| time.duration_since(std::time::UNIX_EPOCH))
-        {
-            bytes.extend_from_slice(&since.as_nanos().to_le_bytes());
-        }
-        Ok(Signature(bytes))
-    }
-
-    fn replace(&self, contents: &[u8], expected: Option<&Digest>) -> Result<(), ReplaceError> {
+    /// [`Storage::replace`] without the backup.
+    fn replace_file(&self, contents: &[u8], expected: Option<&Digest>) -> Result<(), ReplaceError> {
         let io = ReplaceError::Io;
         let target = self.target().map_err(io)?;
         let old = match fs::metadata(&target) {
@@ -666,6 +619,82 @@ impl Storage for FileStorage {
             .map_err(ReplaceError::Unconfirmed)?;
         let _ = sync_directory(directory);
         Err(ReplaceError::Displaced(name))
+    }
+
+    fn holds(target: &Path, expected: Option<&Digest>) -> io::Result<bool> {
+        match read_file(target) {
+            Ok(now) => Ok(Some(&digest(&now)) == expected),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(expected.is_none()),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// Whether nothing has happened to a file for this long. Goes by the change
+/// time, which a rename sets and nobody can set back.
+fn is_older(found: &fs::Metadata, age: Duration) -> bool {
+    #[cfg(unix)]
+    let changed = {
+        use std::os::unix::fs::MetadataExt;
+        u64::try_from(found.ctime())
+            .ok()
+            .map(|seconds| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds))
+    };
+    #[cfg(not(unix))]
+    let changed = found.modified().ok();
+    changed
+        .and_then(|changed| SystemTime::now().duration_since(changed).ok())
+        .is_some_and(|since| since > age)
+}
+
+impl Storage for FileStorage {
+    fn read(&self) -> io::Result<Vec<u8>> {
+        read_file(&self.target()?)
+    }
+
+    fn signature(&self) -> io::Result<Signature> {
+        let found = fs::metadata(self.target()?)?;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&found.len().to_le_bytes());
+        #[cfg(unix)]
+        {
+            // The inode changes when a file is replaced, and the change time
+            // cannot be set back, so that a program that restores the
+            // modification time is noticed too.
+            use std::os::unix::fs::MetadataExt;
+            for part in [found.dev(), found.ino()] {
+                bytes.extend_from_slice(&part.to_le_bytes());
+            }
+            for part in [
+                found.mtime(),
+                found.mtime_nsec(),
+                found.ctime(),
+                found.ctime_nsec(),
+            ] {
+                bytes.extend_from_slice(&part.to_le_bytes());
+            }
+        }
+        #[cfg(not(unix))]
+        if let Ok(Ok(since)) = found
+            .modified()
+            .map(|time| time.duration_since(std::time::UNIX_EPOCH))
+        {
+            bytes.extend_from_slice(&since.as_nanos().to_le_bytes());
+        }
+        Ok(Signature(bytes))
+    }
+
+    fn replace(&self, contents: &[u8], expected: Option<&Digest>) -> Result<(), ReplaceError> {
+        let target = self.target().map_err(ReplaceError::Io)?;
+        let backup = self.backups.before(&target, expected);
+        let result = self.replace_file(contents, expected);
+        if matches!(
+            result,
+            Ok(()) | Err(ReplaceError::Displaced(_) | ReplaceError::Unconfirmed(_))
+        ) {
+            self.backups.replaced(&target, backup);
+        }
+        result
     }
 
     fn write_copy(

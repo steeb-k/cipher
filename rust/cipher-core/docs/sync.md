@@ -252,6 +252,41 @@ device. Until then what is changed goes into the recovery copy that was opened,
 unless another session has written to it meanwhile: a copy is only ever replaced
 by the session that knows what is in it.
 
+## The backup before the first save
+
+`FileStorage::arm_backup` has the next `replace` keep what it replaces: the
+exact bytes on disk, not a new encryption of them. The application arms it after
+each unlock of the safe's own file, so there is one backup per unlock, of the
+file as it was before anything was saved: by the automatic save, a manual one,
+the browser, locking or quitting. It takes the place of the backup of an earlier
+unlock. An unlock that saves nothing leaves that one.
+
+- It is in `<directory>/<name>-<8 hex digits of the path's hash>/`, the path
+  with its links followed, so that every spelling of it finds the same one. It is
+  named
+  `<name> (backup <local time>).kdbx`, mode 0600 in directories of mode 0700.
+  The application's directory is `backups` in its data directory, beside the
+  recovery copies of a Flatpak.
+- The new one is written whole and synced before the file is replaced, and the
+  old one is removed after that. A process that is killed in between leaves both;
+  the newest counts, and the next backup removes the rest.
+- A save that fails and is tried again does not write it again, and the old one
+  stays until a save succeeds. A file that is the same as the newest backup is
+  not kept twice.
+- If it cannot be taken, the save goes ahead, and `take_backup_failure` says so
+  once. No later save takes it: the file is not what it was anymore.
+- A `replace` that does not happen (`Changed`, `Io`) leaves it due.
+- Only the version that was expected is kept: after a merge that is the other
+  device's. A new safe, or a file that was gone, has nothing to keep, and then no
+  later save takes one either.
+- `save` only replaces a file that opened as this safe. `overwrite` also replaces
+  one that did not, and that one, which is set aside as a "replaced" copy, must
+  not push out the backup of a good one: the application calls `disarm_backup`
+  before such an `overwrite`.
+- `latest_backup` finds it, also while the safe is locked, missing or damaged.
+- It opens with the password the safe had then. Nothing reads it back by itself,
+  and the application only hands out copies of it.
+
 ## Ending and locking
 
 `save_before_exit` saves like `save`. It returns `Clean`, `Saved`,

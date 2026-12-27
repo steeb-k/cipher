@@ -67,15 +67,16 @@ throwaway prefix and launches the result.
 ## Browser integration
 Cipher speaks the KeePassXC browser protocol over a Unix socket, so the
 [Cipher Bridge](https://github.com/steeb-k/cipher-browser) extension talks to
-it the way KeePassXC-Browser talks to KeePassXC. Integration is off by
-default; turn it on under *Browser Integration* in the preferences, or with:
+it the way KeePassXC-Browser talks to KeePassXC. Integration is on by
+default, and each browser must still be allowed the first time it asks. Turn it
+off under *Browser Integration* in the preferences, or with:
 
 ```
-gsettings set io.github.steeb_k.Cipher browser-integration true
+gsettings set io.github.steeb_k.Cipher browser-integration false
 ```
 
 For a Flatpak install, run that as
-`flatpak run --command=gsettings io.github.steeb_k.Cipher set io.github.steeb_k.Cipher browser-integration true`.
+`flatpak run --command=gsettings io.github.steeb_k.Cipher set io.github.steeb_k.Cipher browser-integration false`.
 
 While integration is on, Cipher registers its native messaging host with
 Firefox, LibreWolf, Chromium, Chrome, Brave, Vivaldi and Edge, so the

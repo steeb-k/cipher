@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! `gsecrets/widgets/database_settings_dialog.py`.
+use std::cell::RefCell;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -16,8 +17,9 @@ use crate::provider::file_provider::{KeyfileRow, CONFIG_NAME as FILE_CONFIG};
 use crate::provider::pkcs11_provider::CONFIG_NAME as CARD_CONFIG;
 use crate::provider::rows::ProviderRows;
 use crate::provider::yubikey_provider::CONFIG_NAME as TOKEN_CONFIG;
-use crate::safe::{CredentialsError, KeyChange};
+use crate::safe::{CredentialsError, KeyChange, SafeSession};
 use crate::unlocked_database::UnlockedDatabase;
+use crate::widgets::window::Window;
 
 mod imp {
     use std::cell::RefCell;
@@ -194,18 +196,34 @@ glib::wrapper! {
         @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget, gtk::ShortcutManager;
 }
 
+pub const BACKUP_ROW: &str = "safe-backup";
+
+/// Says in the dialog's row which backup there is.
+fn show_backup(session: &SafeSession, row: &adw::ActionRow, button: &gtk::Button) {
+    let backup = session.backup();
+    let (row, button) = (row.downgrade(), button.downgrade());
+    glib::spawn_future_local(async move {
+        let (Some(Some(backup)), Some(row), Some(button)) =
+            (backup.await, row.upgrade(), button.upgrade())
+        else {
+            return;
+        };
+        row.set_title(
+            &gettext("Backup from {date}").replace("{date}", &crate::backup::date(backup.written)),
+        );
+        let folder = backup.path.parent().map(shown_path).unwrap_or_default();
+        row.set_subtitle(
+            &gettext("Kept in {folder}. It opens with the password the safe had then.")
+                .replace("{folder}", &folder),
+        );
+        row.set_subtitle_selectable(true);
+        button.set_visible(true);
+    });
+}
+
 /// `get_host_path`: where the file is for the user, not where Flatpak shows it.
 fn shown_path(path: &Path) -> String {
-    let host = gtk::gio::prelude::FileExt::query_info(
-        &gtk::gio::File::for_path(path),
-        "xattr::document-portal.host-path",
-        gtk::gio::FileQueryInfoFlags::NONE,
-        gtk::gio::Cancellable::NONE,
-    )
-    .ok()
-    .and_then(|info| info.attribute_as_string("xattr::document-portal.host-path"))
-    .map(|path| std::path::PathBuf::from(path.as_str()));
-    let path = host.unwrap_or_else(|| path.to_owned());
+    let path = crate::safe::portal_host_path(path).unwrap_or_else(|| path.to_owned());
     match path.strip_prefix(glib::home_dir()) {
         Ok(relative) => format!("~/{}", relative.display()),
         Err(_) => path.display().to_string(),
@@ -271,6 +289,69 @@ impl DatabaseSettingsDialog {
         self.fill_statistics(database);
         self.fill_details(database);
         self.fill_audit(database);
+        self.fill_backup(database);
+    }
+
+    /// The backup taken before the first save, and a way to get a copy of it.
+    fn fill_backup(&self, database: &UnlockedDatabase) {
+        let imp = self.imp();
+        let Some(page) = imp
+            .path_row
+            .ancestor(adw::PreferencesPage::static_type())
+            .and_downcast::<adw::PreferencesPage>()
+        else {
+            return;
+        };
+        let group = adw::PreferencesGroup::new();
+        group.set_title(&gettext("Backup"));
+        let row = adw::ActionRow::new();
+        row.set_widget_name(BACKUP_ROW);
+        row.set_use_markup(false);
+        row.set_title(&gettext("No Backup Yet"));
+        row.set_subtitle(&gettext(
+            "One is made before the first save after unlocking",
+        ));
+        group.add(&row);
+        page.add(&group);
+
+        let session = database.session();
+        let button = gtk::Button::with_label(&gettext("Save a Copy…"));
+        button.set_valign(gtk::Align::Center);
+        button.set_visible(false);
+        row.add_suffix(&button);
+        let weak = self.downgrade();
+        let copied = session.clone();
+        button.connect_clicked(move |_| {
+            let Some(dialog) = weak.upgrade() else {
+                return;
+            };
+            let Some(window) = dialog.root().and_downcast::<Window>() else {
+                return;
+            };
+            let weak = dialog.downgrade();
+            crate::backup::choose_and_save(&window, &copied, move |message| {
+                if let Some(dialog) = weak.upgrade() {
+                    dialog.add_toast(adw::Toast::new(message));
+                }
+            });
+        });
+
+        show_backup(&session, &row, &button);
+        // The first save may come while the dialog is open.
+        let (weak_row, weak_button) = (row.downgrade(), button.downgrade());
+        let handler = session.connect_notify_local(Some("dirty"), move |session, _| {
+            if let (Some(row), Some(button)) = (weak_row.upgrade(), weak_button.upgrade()) {
+                if !session.is_dirty() {
+                    show_backup(session, &row, &button);
+                }
+            }
+        });
+        let handler = RefCell::new(Some(handler));
+        self.connect_closed(move |_| {
+            if let Some(handler) = handler.take() {
+                session.disconnect(handler);
+            }
+        });
     }
 
     fn fill_statistics(&self, database: &UnlockedDatabase) {

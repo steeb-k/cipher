@@ -425,6 +425,8 @@ fn finger_late(app: &adw::Application) {
     for service in ["fprintd", "logind", "screensaver"] {
         fakes.serve(service);
     }
+    // Closing is hiding only while there is a tray to come back from.
+    fakes.serve("watcher");
     settings::set_run_in_background(true);
     let (window, _keyboard, _) = locked_with_reader(app, "late", &fakes);
 
@@ -495,6 +497,8 @@ fn finger_late(app: &adw::Application) {
 fn finger_tries_stay(app: &adw::Application) {
     let fakes = fakes();
     fakes.serve("fprintd");
+    // Closing is hiding only while there is a tray to come back from.
+    fakes.serve("watcher");
     settings::set_run_in_background(true);
     let (window, _keyboard, path) = locked_with_reader(app, "tries-stay", &fakes);
     let session = window.unlocked_safe().unwrap().session().unwrap();
@@ -629,6 +633,8 @@ fn finger_in_front(app: &adw::Application) {
     other.destroy();
     verifying(&window);
     // Hidden.
+    // Closing is hiding only while there is a tray to come back from.
+    fakes.serve("watcher");
     settings::set_run_in_background(true);
     window.close();
     released();
@@ -1088,7 +1094,9 @@ fn registrations(fakes: &Fakes) -> usize {
 fn tray_item(app: &adw::Application) {
     let fakes = fakes();
     fakes.serve("watcher");
-    assert!(!tray::is_published());
+    // On by default: off first, to see it come.
+    settings::set_run_in_background(false);
+    wait_until("no tray", || !tray::is_published());
     settings::set_run_in_background(true);
     wait_until("the registration", || registrations(&fakes) == 1);
     assert!(tray::is_published());
@@ -1283,18 +1291,13 @@ fn tray_quit_unsaved(app: &adw::Application) {
     assert_eq!(entry_titles(&second), ["Two"]);
 }
 
-fn tray_late_host(app: &adw::Application) {
+fn tray_late_host(_app: &adw::Application) {
     let fakes = fakes();
     settings::set_run_in_background(true);
     spin(300);
     assert!(tray::is_published());
-    // The window still hides, and starting again brings it back.
-    let window = open_window(app);
-    window.close();
-    spin(200);
-    assert!(!window.is_visible());
-    app.activate();
-    wait_until("the window", || window.is_visible());
+    // Nothing to hide to; see `firsthand.rs`.
+    assert!(!tray::can_hide());
     // A panel that comes later, or again.
     fakes.serve("watcher");
     wait_until("the registration", || registrations(&fakes) == 1);
