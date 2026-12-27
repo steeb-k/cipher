@@ -7,7 +7,8 @@ pub const PROFILE: &str = env!("CIPHER_PROFILE");
 pub const NAME: &str = "Cipher";
 pub const GETTEXT_PACKAGE: &str = "secrets";
 pub const LOCALEDIR: &str = env!("CIPHER_LOCALEDIR");
-/// The schema compiled by `build.rs`, for running out of the build tree.
+/// Where the schema is compiled: by `build.rs`, for running out of the build
+/// tree, or under the prefix of an installed build.
 pub const SCHEMA_DIR: &str = env!("CIPHER_SCHEMA_DIR");
 pub const RESOURCE_BASE_PATH: &str = "/org/gnome/World/Secrets";
 

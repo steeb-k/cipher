@@ -39,7 +39,8 @@ gnome.compile_resources(
   gresource_bundle: true,
   source_dir: meson.current_build_dir(),
   install_dir: DATA_DIR,
-  install: true,
+  # The Rust application has them built in.
+  install: not get_option('rust'),
   dependencies: metainfo,
 )
 

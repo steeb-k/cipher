@@ -60,6 +60,7 @@ const TESTS: &[Test] = &[
     ("window_with_a_safe", window_with_a_safe),
     ("closing_and_quitting", closing_and_quitting),
     ("single_instance_signals_and_options", processes),
+    ("self_check_in_narrow_windows", narrow_self_check),
 ];
 
 fn main() -> ExitCode {
@@ -1555,6 +1556,45 @@ fn processes(_app: &adw::Application) {
 // German
 
 /// The single-line entries of `po/de.po`.
+/// Sway shows windows side by side, so with two others there the windows of the
+/// self-check are narrow and its dialogs are bottom sheets. That happened by
+/// chance when a window took long to go away, and aborted in libadwaita.
+fn narrow_self_check(app: &adw::Application) {
+    let others: Vec<adw::ApplicationWindow> = (0..2)
+        .map(|_| {
+            let window = adw::ApplicationWindow::new(app);
+            window.set_size_request(1, 1);
+            window.present();
+            window
+        })
+        .collect();
+    spin(500);
+    let child = binary().arg("--self-check").spawn().expect("cannot run");
+    let narrow = Rc::new(Cell::new(false));
+    // Its first window leaves these a third of the screen.
+    let seen = narrow.clone();
+    let first = others[0].clone();
+    let watch = glib::timeout_add_local(Duration::from_millis(50), move || {
+        seen.set(seen.get() || (1..=450).contains(&first.width()));
+        glib::ControlFlow::Continue
+    });
+    let output = glib::MainContext::default()
+        .block_on(gio::spawn_blocking(move || child.wait_with_output()))
+        .expect("the self-check could not be waited for")
+        .expect("cannot run");
+    watch.remove();
+    for window in others {
+        window.destroy();
+    }
+    assert!(narrow.get(), "the windows were not narrow");
+    assert!(
+        output.status.success(),
+        "{}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 fn german_catalog() -> std::collections::HashMap<String, String> {
     let po = std::fs::read_to_string(format!("{ROOT}/po/de.po")).unwrap();
     let lines: Vec<&str> = po.lines().collect();

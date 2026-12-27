@@ -39,8 +39,8 @@ pub const START_MINIMIZED: &str = "start-minimized";
 pub const QUICK_UNLOCK: &str = "quick-unlock";
 pub const ICON_COLOR: &str = "icon-color";
 
-/// A new `Gio.Settings` for the application's schema: the one compiled with
-/// this build while the build tree exists, else the installed one.
+/// A new `Gio.Settings` for the application's schema: the one compiled in
+/// [`config::SCHEMA_DIR`] if there is one, else the system's.
 pub fn new_settings() -> gio::Settings {
     if Path::new(config::SCHEMA_DIR)
         .join("gschemas.compiled")

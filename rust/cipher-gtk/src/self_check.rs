@@ -180,6 +180,16 @@ fn spin(duration: Duration) {
     main_loop.run();
 }
 
+/// Waits until the widget is laid out, which takes long on a busy machine.
+fn wait_for_size(widget: &impl IsA<gtk::Widget>) {
+    for _ in 0..100 {
+        spin(Duration::from_millis(100));
+        if widget.is_mapped() && widget.width() > 0 {
+            break;
+        }
+    }
+}
+
 fn check_resources(failures: &mut Vec<String>) {
     let base = crate::RESOURCE_BASE_PATH;
     if let Err(err) =
@@ -340,9 +350,15 @@ fn template_child(widget: &gtk::Widget, gtype: glib::Type, name: &str) -> Option
 }
 
 /// The widget, its descendants and all their event controllers. Window
-/// controls are left out: emitting `clicked` there would close the window.
+/// controls are left out, and those of a dialog: emitting `clicked` there would
+/// close the window or the dialog.
+///
+/// Of a dialog only its content is looked at. Around it is what libadwaita
+/// shows it in, which on a narrow window is a bottom sheet with a button that no
+/// user can reach: `clicked` there opens the sheet again after it was closed,
+/// and closing it a second time is an assertion failure in libadwaita.
 fn collect_objects(widget: &gtk::Widget, objects: &mut Vec<(glib::Object, &'static str)>) {
-    if widget.is::<gtk::WindowControls>() {
+    if widget.is::<gtk::WindowControls>() || widget.type_().name() == "AdwSheetControls" {
         return;
     }
     objects.push((widget.clone().upcast(), ""));
@@ -353,6 +369,12 @@ fn collect_objects(widget: &gtk::Widget, objects: &mut Vec<(glib::Object, &'stat
             .filter_map(|i| controllers.item(i))
             .map(|controller| (controller, owner)),
     );
+    if let Some(dialog) = widget.downcast_ref::<adw::Dialog>() {
+        if let Some(content) = dialog.child() {
+            collect_objects(&content, objects);
+        }
+        return;
+    }
     let mut child = widget.first_child();
     while let Some(widget) = child {
         collect_objects(&widget, objects);
@@ -412,12 +434,20 @@ fn present(
         host.present();
         if let Some(dialog) = widget.downcast_ref::<adw::Dialog>() {
             host.set_content(Some(&gtk::Box::new(gtk::Orientation::Vertical, 0)));
+            // Until the window has a size libadwaita does not know that it is
+            // too narrow for a floating dialog, and changing over logs warnings.
+            wait_for_size(host);
             dialog.present(Some(host));
         } else if let Some(popover) = widget.downcast_ref::<gtk::Popover>() {
-            let anchor = gtk::Button::new();
+            // Small, so that there is room beside it: GTK 4.22 takes a popover
+            // down again that is left with none.
+            let anchor = gtk::Button::builder()
+                .halign(gtk::Align::Center)
+                .valign(gtk::Align::Center)
+                .build();
             host.set_content(Some(&anchor));
             // Popping up before the window is on screen blocks in Wayland.
-            spin(Duration::from_millis(200));
+            wait_for_size(host);
             popover.set_parent(&anchor);
             popover.popup();
         } else if widget.is::<gtk::FlowBoxChild>() {
@@ -432,7 +462,12 @@ fn present(
             host.set_content(Some(widget));
         }
     }
-    spin(Duration::from_millis(100));
+    wait_for_size(widget);
+    // A dialog is given its own size while it opens.
+    let content = widget.downcast_ref::<adw::Dialog>().and_then(|d| d.child());
+    if let Some(content) = content {
+        wait_for_size(&content);
+    }
     if !widget.is_mapped() {
         failures.push(format!("{ui}.ui: was not mapped"));
     }

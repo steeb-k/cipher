@@ -7,3 +7,15 @@ option(
   ],
   value: 'default'
 )
+option(
+  'rust',
+  type: 'boolean',
+  value: false,
+  description: 'Build and install the Rust application instead of the Python one'
+)
+option(
+  'cargo_offline',
+  type: 'boolean',
+  value: false,
+  description: 'With -Drust=true, keep cargo off the network (vendored crates)'
+)

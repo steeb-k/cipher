@@ -1,0 +1,80 @@
+# Checks of the Rust rewrite, and a development Flatpak of it as an artifact.
+# Nothing here publishes, tags or releases anything; releases are ci.yml's.
+name: Rust
+
+on:
+  push:
+    branches: [rust-rewrite]
+  pull_request:
+    branches: [rust-rewrite]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Format, lint and test
+    runs-on: ubuntu-24.04
+    # Arch for a GTK and libadwaita as new as the application needs, and as the
+    # tests were written against.
+    container:
+      image: archlinux:base-devel
+    timeout-minutes: 120
+    steps:
+      # The image leaves out locales, which the tests need one of.
+      - name: Install the dependencies
+        run: |
+          sed -i '/^NoExtract/d' /etc/pacman.conf
+          pacman -Syu --noconfirm glibc
+          pacman -S --noconfirm --needed git rust gtk4 libadwaita gtksourceview5 \
+            glib2-devel gettext libxml2 sway wtype dbus python python-gobject \
+            openssl nodejs adwaita-icon-theme ttf-dejavu
+          echo 'en_US.UTF-8 UTF-8' >> /etc/locale.gen
+          locale-gen
+
+      - uses: actions/checkout@v7
+
+      # Not as root, which can write the files that tests make unwritable.
+      - name: Make a user for the build
+        run: |
+          useradd --create-home builder
+          chown -R builder: "$GITHUB_WORKSPACE"
+
+      - name: The vendored sources match the lock file
+        run: python3 tools/generate-cargo-sources.py --check
+
+      - name: Format
+        run: runuser -u builder -- env HOME=/home/builder sh -c 'cd rust && cargo fmt --all --check'
+
+      - name: Lint
+        run: >-
+          runuser -u builder -- env HOME=/home/builder sh -c
+          'cd rust && cargo clippy --workspace --all-targets --locked -- -D warnings'
+
+      # The GTK suites run themselves under cipher-gtk/tests/headless.sh. The one
+      # that needs a checkout of Cipher Bridge says "skipped".
+      - name: Test
+        run: runuser -u builder -- env HOME=/home/builder sh -c 'cd rust && cargo test --workspace --locked'
+
+  flatpak:
+    name: Development Flatpak (x86_64)
+    runs-on: ubuntu-24.04
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:gnome-50
+      options: --privileged
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: flatpak/flatpak-github-actions/flatpak-builder@v6
+        with:
+          manifest-path: flatpak/io.github.steeb_k.Cipher.Devel.rust.json
+          bundle: io.github.steeb_k.Cipher.Devel-x86_64.flatpak
+          artifact-name: io.github.steeb_k.Cipher.Devel-x86_64.flatpak
+          arch: x86_64
+          branch: devel

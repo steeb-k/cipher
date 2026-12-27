@@ -14,6 +14,7 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
     process::Command,
+    time::SystemTime,
 };
 
 const BASE_APP_ID: &str = "io.github.steeb_k.Cipher";
@@ -24,6 +25,7 @@ fn main() {
     // build from the tree never shares settings with an installed Cipher.
     println!("cargo:rerun-if-env-changed=CIPHER_PROFILE");
     println!("cargo:rerun-if-env-changed=CIPHER_LOCALEDIR");
+    println!("cargo:rerun-if-env-changed=CIPHER_SCHEMA_DIR");
     let devel = env::var("CIPHER_PROFILE").map_or(true, |p| p != "default");
     let app_id = if devel {
         format!("{BASE_APP_ID}.Devel")
@@ -81,7 +83,12 @@ fn main() {
     // The Python application installs its icon into the hicolor theme. Here it
     // is bundled, under the ID that the window asks for.
     let icons = data.join("icons/hicolor");
-    let icon = icons.join("scalable/apps/cipher.svg");
+    // Development builds wear the hazard strip of GNOME's nightly icons.
+    let icon = icons.join(if devel {
+        format!("scalable/apps/{BASE_APP_ID}.Devel.svg")
+    } else {
+        "scalable/apps/cipher.svg".to_owned()
+    });
     let symbolic = icons.join("symbolic/apps/cipher-symbolic.svg");
     println!("cargo:rerun-if-changed={}", icon.display());
     println!("cargo:rerun-if-changed={}", symbolic.display());
@@ -116,6 +123,18 @@ fn main() {
     let text = fs::read_to_string(&manifest).expect("cannot read the manifest back");
     fs::write(&manifest, text.replace("  </gresource>", &entry)).expect("cannot add the icon");
 
+    // `compile_resources` has cargo watch every file of the bundle, these two
+    // included. Written while this script runs, they would look changed on
+    // every build after it, which recompiles the crate each time. What they are
+    // made of is watched above.
+    for generated in [&manifest, &out.join(format!("{app_id}.metainfo.xml"))] {
+        fs::File::options()
+            .write(true)
+            .open(generated)
+            .and_then(|file| file.set_modified(SystemTime::UNIX_EPOCH))
+            .unwrap_or_else(|err| panic!("cannot date {}: {err}", generated.display()));
+    }
+
     write_expectations(&manifest_dir.join("../.."), &out);
 
     glib_build_tools::compile_resources(
@@ -130,10 +149,15 @@ fn main() {
         if devel { "Devel" } else { "" }
     );
     println!("cargo:rustc-env=CIPHER_VERSION={}", version(&manifest_dir));
-    println!("cargo:rustc-env=CIPHER_SCHEMA_DIR={}", schemas.display());
-    let localedir =
-        env::var("CIPHER_LOCALEDIR").unwrap_or_else(|_| localedir.display().to_string());
-    println!("cargo:rustc-env=CIPHER_LOCALEDIR={localedir}");
+    // A build that will be installed (`rust/meson.build`) names the directories
+    // of its prefix; otherwise the binary uses what was compiled here.
+    for (variable, built) in [
+        ("CIPHER_SCHEMA_DIR", schemas),
+        ("CIPHER_LOCALEDIR", localedir),
+    ] {
+        let dir = env::var(variable).unwrap_or_else(|_| built.display().to_string());
+        println!("cargo:rustc-env={variable}={dir}");
+    }
 }
 
 fn run(command: &mut Command) {

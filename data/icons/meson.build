@@ -9,8 +9,14 @@ datadir = join_paths('share', 'icons')
 # The installed name must match application_id, since that is what
 # set_default_icon_name() and the desktop file's Icon key both use.
 appicondir = join_paths('hicolor', 'scalable', 'apps')
+# A development build of the Rust application wears the hazard strip of GNOME's
+# nightly icons.
+appicon = 'cipher.svg'
+if get_option('rust') and profile == 'Devel'
+  appicon = '@0@.svg'.format(application_id)
+endif
 install_data(
-  join_paths(appicondir, 'cipher.svg'),
+  join_paths(appicondir, appicon),
   install_dir: join_paths(datadir, appicondir),
   rename: '@0@.svg'.format(application_id),
 )

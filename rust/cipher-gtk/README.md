@@ -33,12 +33,15 @@ it in your session therefore reads and writes your real settings under
 | --- | --- |
 | `CIPHER_PROFILE=default` | The release ID and no devel style, as Meson's `profile`. The default here is development. |
 | `CIPHER_LOCALEDIR` | Where an installed build finds its translations. |
+| `CIPHER_SCHEMA_DIR` | Where an installed build finds the compiled GSettings schema. |
 | `PKCS11_LIB` | The smart card module, by default `/usr/lib/opensc-pkcs11.so`. The variable `CIPHER_PKCS11_LIB` overrides it at run time. |
 
 `cargo test` never touches the real desktop: `tests/shell.rs`,
 `tests/safes.rs`, `tests/losses.rs`, `tests/providers.rs`, `tests/browser.rs`,
 `tests/desktop.rs` and `tests/network.rs` re-run themselves under `tests/headless.sh`, a private sway
-and D-Bus session with a scratch home and in-memory settings. The same script runs
+and D-Bus session with a scratch home and in-memory settings. Its directory is
+made under `TMPDIR`, which has to be short: the browser socket is in it, and the
+path of a Unix socket cannot be longer than 107 bytes. The same script runs
 other things there:
 
 ```sh
@@ -85,6 +88,68 @@ variable and says "skipped" without:
 | `CIPHER_FIXTURE`, `CIPHER_SHOTS` | Pictures of every page of one safe |
 | `CIPHER_SMALL_DISK` | A disk that is full; a small tmpfs in `unshare -m` will do |
 | `CIPHER_SLOW` | The real inactivity timer |
+
+## Packaging
+
+### Meson
+
+```sh
+meson setup BUILD --prefix=PREFIX -Drust=true [-Dprofile=development]
+meson install -C BUILD
+```
+
+`-Drust=true` installs the Rust application instead of the Python one. `data/`
+and `po/` are the same for both; `../meson.build` runs cargo (release,
+`--locked`, and `--offline` with `-Dcargo_offline=true`) and sets `CIPHER_PROFILE`,
+`CIPHER_SCHEMA_DIR`, `CIPHER_LOCALEDIR` and `PKCS11_LIB` for the prefix. It does
+not need the Python modules.
+
+Installed are `bin/cipher` (`cipher-gtk`), `bin/cipher-proxy` beside it, the
+schema, translations, desktop file, metainfo, MIME type and icons. A development
+build installs the icon with the hazard strip,
+`data/icons/hicolor/scalable/apps/io.github.steeb_k.Cipher.Devel.svg`, which is
+`cipher.svg` with a strip added; redo it when the artwork changes. There is no
+D-Bus service file, as in Python. The browser manifests are written by the
+application, not installed, and a development build writes none.
+
+### Flatpak (development only)
+
+`../../flatpak/io.github.steeb_k.Cipher.Devel.rust.json` builds
+`io.github.steeb_k.Cipher.Devel`. That is also the ID of the Python development
+manifest, so installing one replaces the other. There is no release manifest for
+the Rust application yet.
+
+```sh
+flatpak install flathub org.gnome.Sdk//50 org.gnome.Platform//50 \
+    org.freedesktop.Sdk.Extension.rust-stable//25.08
+flatpak-builder --user --install --force-clean _build/flatpak \
+    flatpak/io.github.steeb_k.Cipher.Devel.rust.json
+```
+
+The crates are vendored through `../../flatpak/rust-cargo-sources.json`. After a
+change of `Cargo.lock`, run `tools/generate-cargo-sources.py`; CI checks it.
+
+| Permission | What needs it |
+| --- | --- |
+| `--socket=wayland`, `--socket=fallback-x11`, `--share=ipc` | The window; `ipc` is for X11. |
+| `--device=dri` | GPU rendering. Covered by `all`, listed as in the Python manifest. |
+| `--device=all` | YubiKeys, which `provider/usb.rs` reaches through `/dev/bus/usb`. `--device=usb` shows the sandbox the same and nothing else, but needs Flatpak 1.16; to be narrowed once a key has been tried. |
+| `--socket=pcsc` | Smart cards, through OpenSC and the host's `pcscd`. |
+| `--share=network` | Website icons and the breach check. |
+| `--system-talk-name=net.reactivated.Fprint` | Fingerprint unlock. |
+| `--system-talk-name=org.freedesktop.login1` | Locking on suspend. |
+| `--talk-name=org.gnome.ScreenSaver`, `--talk-name=org.freedesktop.ScreenSaver` | Locking with the screen where the desktop portal does not tell of it. Without these the sandbox drops the signals that `sleep.rs` listens for. |
+| `--talk-name=org.kde.StatusNotifierWatcher` | The tray icon. |
+
+The browser socket needs none: it is in `$XDG_RUNTIME_DIR/app/$FLATPAK_ID`,
+which the host sees too. Start at login goes through the background portal, and
+recovery copies are kept in the application's data directory
+(`~/.var/app/ID/data/secrets/copies`), since the document portal gives access to
+the safe's file only.
+
+A release manifest would also need the Python release manifest's seven
+`--filesystem=...NativeMessagingHosts:create` entries, for registering with
+browsers. A development build never registers, so this one does not ask for them.
 
 ## What is ported
 
@@ -242,7 +307,7 @@ the local network.
 
 ## Not ported
 
-Passkeys and packaging. The Python application has no import or export beyond
+Passkeys, and release packaging (see "Packaging"). The Python application has no import or export beyond
 "Save a Copy" and "Merge from File", which are ported.
 
 ## Differences from Python
@@ -411,6 +476,12 @@ The modules mirror `gsecrets/`: `src/*.rs` for the top-level files,
   notes dialog is built.
 - Popping up a popover before its window is on screen blocked inside the Wayland
   client library in the headless session.
+- GTK 4.22, which the GNOME 50 runtime has, takes a popover down again at once
+  if there is no room for it beside its anchor. GTK 4.24 shows it.
+- On a window narrower than 450 pixels an `AdwDialog` is a bottom sheet, which
+  has a hidden button of its own. Emitting `clicked` there reopens a closed
+  dialog, and closing that aborts in `adw-dialog-host.c`. No user can reach the
+  button; code that walks through a dialog's widgets has to start at its child.
 - Presenting `PasswordGeneratorDialog` while another dialog is still closing can
   log a `gtk_widget_is_ancestor` critical. This is a bug in GTK (4.24.2), also
   reproducible from Python without any code of Cipher: `gtk_label_grab_focus`
