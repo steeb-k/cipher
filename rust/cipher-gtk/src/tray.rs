@@ -264,7 +264,7 @@ fn pixmap(name: &str) -> Vec<(i32, i32, Vec<u8>)> {
     let source = picture.read_pixel_bytes();
     let mut argb = Vec::with_capacity((width * height * 4) as usize);
     for row in source.chunks(stride).take(height as usize) {
-        for pixel in row[..width as usize * 4].chunks_exact(4) {
+        for pixel in row[..width as usize * 4].as_chunks::<4>().0 {
             argb.extend_from_slice(&[pixel[3], pixel[0], pixel[1], pixel[2]]);
         }
     }

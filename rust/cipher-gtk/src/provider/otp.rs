@@ -130,7 +130,9 @@ pub fn frame_reports(command: u8, payload: &[u8; PAYLOAD_SIZE]) -> Vec<[u8; REPO
     frame[PAYLOAD_SIZE + 1..PAYLOAD_SIZE + 3].copy_from_slice(&crc16(payload).to_le_bytes());
     let parts = FRAME_SIZE / DATA_SIZE;
     frame
-        .chunks_exact(DATA_SIZE)
+        .as_chunks::<DATA_SIZE>()
+        .0
+        .iter()
         .enumerate()
         .filter(|(n, chunk)| *n == 0 || *n == parts - 1 || chunk.iter().any(|&b| b != 0))
         .map(|(n, chunk)| {
@@ -386,7 +388,9 @@ mod tests {
         answer[RESPONSE_SIZE..RESPONSE_SIZE + 2].copy_from_slice(&crc.to_le_bytes());
         assert!(crc_holds(&answer[..RESPONSE_SIZE + 2]));
         let mut reads: Vec<[u8; REPORT_SIZE]> = answer
-            .chunks_exact(DATA_SIZE)
+            .as_chunks::<DATA_SIZE>()
+            .0
+            .iter()
             .enumerate()
             .map(|(at, data)| {
                 let mut report = [0; REPORT_SIZE];

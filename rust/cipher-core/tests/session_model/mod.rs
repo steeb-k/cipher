@@ -370,7 +370,7 @@ pub fn run(input: &[u8]) {
     let mut users = [User::new(&storage), User::new(&storage)];
     let mut safe = Words::new();
     let mut old: Vec<Vec<u8>> = Vec::new();
-    for (number, step) in input.chunks_exact(2).take(60).enumerate() {
+    for (number, step) in input.as_chunks::<2>().0.iter().take(60).enumerate() {
         let [what, how] = [step[0], step[1]];
         let who = usize::from(what >> 7);
         let fault = FAULTS[usize::from(how % 16)];

@@ -136,7 +136,7 @@ fn aes_kdf(key: &[u8; 32], seed: &[u8], rounds: u64) -> Result<Zeroizing<[u8; 32
     let aes = Aes256::new_from_slice(seed)
         .map_err(|_| Error::Header("the AES-KDF seed is not 32 bytes"))?;
     let mut blocks = [cipher::Block::<Aes256>::default(); 2];
-    for (block, half) in blocks.iter_mut().zip(key.chunks_exact(16)) {
+    for (block, half) in blocks.iter_mut().zip(key.as_chunks::<16>().0) {
         block.copy_from_slice(half);
     }
     for _ in 0..rounds {
