@@ -2,6 +2,7 @@
 //! `gsecrets/widgets/browsing_panel.py`. What is listed is decided by
 //! `crate::element`.
 use adw::subclass::prelude::*;
+use cipher_core::Uuid;
 use gtk::prelude::*;
 use gtk::{gio, glib};
 
@@ -207,6 +208,19 @@ impl BrowsingPanel {
             imp._empty_group_box.get().upcast()
         };
         imp._stack.set_visible_child(&child);
+    }
+
+    /// Scrolls no further than it takes to show the row of this element.
+    pub fn reveal(&self, id: Uuid) {
+        let at = self
+            .store()
+            .iter::<Element>()
+            .position(|element| element.is_ok_and(|element| element.id() == id));
+        if let Some(at) = at.and_then(|at| u32::try_from(at).ok()) {
+            self.imp()
+                ._list_view
+                .scroll_to(at, gtk::ListScrollFlags::NONE, None);
+        }
     }
 
     pub fn scroll_to_top(&self) {

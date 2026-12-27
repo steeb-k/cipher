@@ -12,6 +12,7 @@ use adw::prelude::*;
 use cipher_core::{Credentials, KeySource, Safe, Uuid};
 use cipher_gtk::config_manager as settings;
 use cipher_gtk::entry_page::EntryPage;
+use cipher_gtk::unlocked_database::UnlockedDatabase;
 use cipher_gtk::widgets::window::View;
 use common::*;
 
@@ -44,6 +45,8 @@ const TESTS: &[Test] = &[
     ("secrets_after_lock", secrets_after_lock),
     ("one_edit_in_other_safes", other_safes),
     ("pictures", pictures),
+    ("back_right_after_saving_a_new_entry", back_after_saving),
+    ("deleted_on_a_phone", deleted_on_a_phone),
 ];
 
 fn main() -> ExitCode {
@@ -921,4 +924,136 @@ fn pictures(app: &adw::Application) {
     window.unlocked_safe().unwrap().dispose();
     window.create_new_database(&scratch("shown.kdbx"));
     shoot("create");
+}
+
+/// It said "No changes made", since the entry had already been saved without
+/// asking, and the list showed its top while a new entry is at the end.
+fn back_after_saving(app: &adw::Application) {
+    let many = |safe: &mut Safe, root| {
+        for number in 0..60 {
+            let title = format!("entry {number:02}");
+            safe.add_entry(root, &title, "", "").unwrap();
+        }
+    };
+    // How long after the last change Ctrl+S is pressed: at once, while the
+    // automatic save runs, and after it.
+    for (name, automatic, wait) in [
+        ("back-at-once", true, 0),
+        ("back-during", true, 2005),
+        ("back-after", true, 4000),
+        ("back-manual", false, 0),
+    ] {
+        settings::set_save_automatically(automatic);
+        let path = safe_in(name, many);
+        let (window, database) = open(app, &path);
+        activate(&window, "win.db.add_entry");
+        wait_until("the new entry", || database.entry_page().is_some());
+        let page = database.entry_page().unwrap();
+        title(&page).set_text("1afakery");
+        spin(wait);
+        activate(&window, "win.db.save");
+        activate(&window, "win.go_back");
+        wait_until("the save", || {
+            !database.session().is_dirty() && !database.session().is_busy()
+        });
+        spin(300);
+        assert!(
+            entry_titles(&path).contains(&"1afakery".to_owned()),
+            "{name}"
+        );
+        assert!(
+            toasted(&window, "Safe saved"),
+            "{name}: {:?}",
+            window.notifications()
+        );
+        assert!(!toasted(&window, "No changes made"), "{name}");
+        assert_eq!(listed(&database).last().unwrap(), "1afakery", "{name}");
+        shoot(name);
+        // In sight, and not only in the list.
+        let label = all::<gtk::Inscription>(&database)
+            .into_iter()
+            .find(|label| label.text().as_deref() == Some("1afakery") && label.is_mapped());
+        let bounds = label.and_then(|label| label.compute_bounds(&database));
+        assert!(
+            bounds.is_some_and(|bounds| {
+                bounds.y() > 0.0 && bounds.y() + bounds.height() <= database.height() as f32
+            }),
+            "{name}: the new entry is out of sight: {bounds:?}"
+        );
+        // Nothing has changed since, and it was said that all is saved.
+        save(&window, &database);
+        assert!(toasted(&window, "No changes made"), "{name}");
+        window.force_close();
+    }
+}
+
+/// What KeePassDX and the Nextcloud client do to the file. The app has it open,
+/// saves by itself, and must neither write nor bring anything back.
+fn deleted_on_a_phone(app: &adw::Application) {
+    let fixture = |name: &str| {
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let directory = directory.join("../cipher-core/tests/data/keepassdx");
+        std::fs::read(directory.join(name)).unwrap()
+    };
+    let download = |path: &Path, contents: &[u8]| {
+        let part = path.with_file_name(".safe.~part");
+        std::fs::write(&part, contents).unwrap();
+        std::fs::rename(part, path).unwrap();
+    };
+    let live = |database: &UnlockedDatabase| -> Vec<String> {
+        listed(database)
+            .into_iter()
+            .filter(|title| title.starts_with('1'))
+            .collect()
+    };
+    settings::set_save_automatically(true);
+    let path = scratch("phone.kdbx");
+    std::fs::write(&path, fixture("0-cipher.kdbx")).unwrap();
+    let window = open_window(app);
+    window.start_database_opening_routine(&path);
+    let database = unlock(&window, "lab-master-pass-1");
+    assert_eq!(live(&database), ["1a-n1", "1b-n1"]);
+
+    for (name, left) in [("1-recycled-one.kdbx", 1), ("2-recycled-both.kdbx", 0)] {
+        let theirs = fixture(name);
+        download(&path, &theirs);
+        wait_until("the deletion", || live(&database).len() == left);
+        assert!(!database.session().is_dirty());
+        // Longer than it takes to save by itself.
+        spin(3000);
+        assert!(
+            std::fs::read(&path).unwrap() == theirs,
+            "{name} is written over"
+        );
+        assert!(toasted(&window, "Safe updated with changes made elsewhere"));
+        assert!(!toasted(&window, "Merged with changes made elsewhere"));
+    }
+
+    // Something is typed here while they are deleted for good, so that the
+    // client finds both changed.
+    let id = item(&database, "seed-i0").id;
+    title(&open_page(&database, id)).set_text("typed here");
+    wait_until("the save", || !database.session().is_dirty());
+    let ours = path.with_file_name("phone (conflicted copy 2026-12-27 101510).kdbx");
+    std::fs::rename(&path, &ours).unwrap();
+    spin(6000);
+    assert!(!path.exists(), "the file is written while the client works");
+    download(&path, &fixture("4-deleted-both.kdbx"));
+    wait_until("the deletions", || {
+        !has_item(&database, "1a-n1") && !has_item(&database, "1b-n1")
+    });
+    wait_until("the save", || {
+        let safe = open_file(&path, Credentials::password("lab-master-pass-1"));
+        safe.is_some_and(|safe| {
+            let titles: Vec<String> = safe
+                .safe()
+                .unwrap()
+                .entries()
+                .filter_map(|entry| entry.title())
+                .map(|title| title.to_string())
+                .collect();
+            titles.contains(&"typed here".to_owned())
+                && !titles.iter().any(|title| title.starts_with('1'))
+        })
+    });
 }

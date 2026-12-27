@@ -105,7 +105,7 @@ pub struct Adopted {
 /// saved here still exists. Refusing while there are unsaved changes is the
 /// caller's job.
 pub fn adopt_merged(mut file: Safe, memory: &Safe) -> Adopted {
-    let (contributed, error) = match merge(&mut file, memory) {
+    let (contributed, error) = match merge_with(&mut file, memory, false) {
         Ok(result) => (result, None),
         Err(error) => (MergeResult::default(), Some(error)),
     };
@@ -448,24 +448,114 @@ fn feed(hash: &mut Sha256, text: &[u8]) {
     hash.update(text);
 }
 
-/// Whether `Times` says nothing that counts, as when only a move has put it
-/// there.
-fn only_volatile(times: &Element) -> bool {
-    times
-        .elements()
-        .all(|time| VOLATILE_TIMES.contains(&time.name.as_str()))
+/// Fields that every entry has. Programs differ in whether they write one that
+/// is empty, and mark them as protected by the settings of the safe.
+const STANDARD_FIELDS: [&str; 5] = ["Title", "UserName", "Password", "URL", "Notes"];
+
+/// What the path to a part of an entry calls the `String` of one of these.
+const STANDARD_STRING: &str = "String of a standard field";
+
+fn is_true(text: &str) -> bool {
+    text.trim().eq_ignore_ascii_case("true")
 }
 
-/// Hash an element the way its canonical XML would be: attributes in order of
-/// their names, and no difference between kinds of text.
+/// Whether an element holds nothing at all.
+fn is_blank(element: &Element) -> bool {
+    element.attributes.is_empty()
+        && element.elements().next().is_none()
+        && element.text().is_none_or(|text| text.trim().is_empty())
+}
+
+/// Whether a part of an entry says no more than leaving it out would. `path`
+/// leads to what it is in, from the entry on. KeePass, KeePassXC, KeePassDX
+/// and Cipher each leave out others of these, and each writes the whole safe
+/// its own way when it changes one entry.
+fn says_nothing(path: &[String], part: &Element) -> bool {
+    let plain = part.attributes.is_empty() && part.elements().next().is_none();
+    let text = || part.text().map(|text| text.trim().to_owned());
+    let text_is = |wanted: &str| plain && text().is_none_or(|t| t.is_empty() || t == wanted);
+    let all_say_nothing = || {
+        let mut inner = path.to_vec();
+        inner.push(part.name.clone());
+        part.attributes.is_empty()
+            && part.elements().all(|child| says_nothing(&inner, child))
+            && (part.elements().next().is_some() || is_blank(part))
+    };
+    let path: Vec<&str> = path.iter().skip(1).map(String::as_str).collect();
+    match (path.as_slice(), part.name.as_str()) {
+        ([], "History" | "PreviousParentGroup") => true,
+        ([], "Times") => part
+            .elements()
+            .all(|time| VOLATILE_TIMES.contains(&time.name.as_str())),
+        (["Times"], name) => VOLATILE_TIMES.contains(&name),
+        ([], "ForegroundColor" | "BackgroundColor" | "OverrideURL" | "Tags") => is_blank(part),
+        ([], "IconID") => text_is("0"),
+        ([], "CustomIconUUID") => {
+            is_blank(part) || plain && text().is_some_and(|t| Uuid::decode(&t) == Some(Uuid::NIL))
+        }
+        ([], "QualityCheck") => plain && text().is_none_or(|t| t.is_empty() || is_true(&t)),
+        ([], "CustomData") => is_blank(part),
+        ([], "String") => {
+            STANDARD_FIELDS.contains(&part.text_of("Key").as_str())
+                && part
+                    .child("Value")
+                    .is_none_or(|value| value.text().is_none_or(|text| text.is_empty()))
+                && part
+                    .elements()
+                    .all(|child| child.name == "Key" || child.name == "Value")
+        }
+        ([], "AutoType") | (["AutoType"], "Association") => all_say_nothing(),
+        (["AutoType"], "Enabled") => plain && text().is_none_or(|t| t.is_empty() || is_true(&t)),
+        (["AutoType"], "DataTransferObfuscation") => text_is("0"),
+        (["AutoType"], "DefaultSequence") => is_blank(part),
+        (["AutoType", "Association"], "Window" | "KeystrokeSequence") => is_blank(part),
+        _ => false,
+    }
+}
+
+/// The text of a part of an entry in one spelling, if it has several.
+fn one_spelling(path: &[String], part: &Element) -> Option<String> {
+    let path: Vec<&str> = path.iter().skip(1).map(String::as_str).collect();
+    let text = || part.text().map(|text| text.trim().to_owned());
+    match (path.as_slice(), part.name.as_str()) {
+        (["Times"], "Expires") | (["AutoType"], "Enabled") | ([], "QualityCheck") => {
+            Some(is_true(&text()?).to_string())
+        }
+        (["Times"], _) => Some(Time::parse(&text()?)?.unix().to_string()),
+        ([], "ForegroundColor" | "BackgroundColor") => Some(text()?.to_ascii_uppercase()),
+        ([], "Tags") => Some(
+            text()?
+                .split([';', ','])
+                .map(str::trim)
+                .filter(|tag| !tag.is_empty())
+                .collect::<Vec<_>>()
+                .join(";"),
+        ),
+        _ => None,
+    }
+}
+
+/// Hash what an element says, and not how a program happens to write it: the
+/// order of attributes and of parts with different names, the kinds of text and
+/// parts that say nothing make no difference. What is not known here does.
 fn hash_element(hash: &mut Sha256, element: &Element, path: &mut Vec<String>, digests: &Digests) {
     hash.update(b"<");
     feed(hash, element.name.as_bytes());
     // A reference is compared by the content it refers to.
     let reference = path.len() == 2 && path[1] == "Binary" && element.name == "Value";
+    let field_value = path.len() == 2
+        && element.name == "Value"
+        && [STANDARD_STRING, "String"].contains(&path[1].as_str());
     let mut attributes: Vec<_> = element.attributes.iter().collect();
     attributes.sort();
     for (name, value) in attributes {
+        if field_value && name == "Protected" {
+            // Said by the settings of the safe for the fields every entry has.
+            if is_true(value) && path[1] == "String" {
+                feed(hash, b"Protected");
+            }
+            continue;
+        }
         feed(hash, name.as_bytes());
         if reference && name == "Ref" {
             let digest = value.parse().ok().and_then(|n: u64| digests.get(&n));
@@ -488,22 +578,31 @@ fn hash_element(hash: &mut Sha256, element: &Element, path: &mut Vec<String>, di
         }
         text.clear();
     };
-    path.push(element.name.clone());
+    let spelled = one_spelling(path, element);
+    if let Some(spelled) = &spelled {
+        text.extend_from_slice(spelled.as_bytes());
+    }
+    let standard = element.name == "String"
+        && path.len() == 1
+        && STANDARD_FIELDS.contains(&element.text_of("Key").as_str());
+    path.push(if standard {
+        STANDARD_STRING.to_owned()
+    } else {
+        element.name.clone()
+    });
+    let mut parts: Vec<(&str, String, &Element)> = Vec::new();
     for node in &element.children {
         match node {
+            Node::Text(_) | Node::CData(_) if spelled.is_some() => {}
             Node::Text(part) | Node::CData(part) => text.extend_from_slice(part.as_bytes()),
             Node::Protected(value) => text.extend_from_slice(value.expose()),
             Node::Element(child) => {
-                let skipped = (path.len() == 1
-                    && (child.name == "History"
-                        || child.name == "PreviousParentGroup"
-                        || child.name == "Times" && only_volatile(child)))
-                    || (path.len() == 2
-                        && path[1] == "Times"
-                        && VOLATILE_TIMES.contains(&child.name.as_str()));
-                if !skipped {
-                    flush(hash, &mut text);
-                    hash_element(hash, child, path, digests);
+                if !says_nothing(path, child) {
+                    let key = match child.name.as_str() {
+                        "String" | "Binary" | "Item" => child.text_of("Key"),
+                        _ => String::new(),
+                    };
+                    parts.push((&child.name, key, child));
                 }
             }
             Node::Comment(part) | Node::Instruction(part) | Node::Doctype(part) => {
@@ -514,6 +613,11 @@ fn hash_element(hash: &mut Sha256, element: &Element, path: &mut Vec<String>, di
         }
     }
     flush(hash, &mut text);
+    // Parts of one name and key stay in their order, which can mean something.
+    parts.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    for (.., part) in parts {
+        hash_element(hash, part, path, digests);
+    }
     path.pop();
     hash.update(b"/");
 }
@@ -545,6 +649,18 @@ fn only_outlived(a: &Element, b: &Element, digests: &Digests) -> bool {
         && fingerprint(&older, digests) == fingerprint(newer, digests)
 }
 
+/// [`fingerprint`] without the time of the last change. KeePassDX moves that
+/// when it moves an entry, into the recycle bin for one, and keeps no version.
+fn content(entry: &Element, digests: &Digests) -> [u8; 32] {
+    let mut copy = without_history(entry);
+    if let Some(times) = copy.child_mut("Times") {
+        times
+            .children
+            .retain(|node| !matches!(node, Node::Element(e) if e.name == "LastModificationTime"));
+    }
+    fingerprint(&copy, digests)
+}
+
 fn without_history(entry: &Element) -> Element {
     let mut copy = entry.clone();
     copy.children
@@ -560,20 +676,51 @@ struct History<'a> {
     digests: &'a Digests,
     limits: (Option<u64>, Option<u64>),
     sizes: &'a BTreeMap<u64, usize>,
+    /// Put a history in order and within the limits even if nothing is added
+    /// to it.
+    tidy: bool,
 }
 
 impl History<'_> {
     /// Add versions to an entry's history, oldest first, without duplicates.
     fn combine(&self, entry: &mut Element, added: Vec<Element>) {
+        if added.is_empty() && !self.tidy {
+            return;
+        }
         let existing = versions(entry);
         let mut seen = HashSet::from([fingerprint(entry, self.digests)]);
         let mut merged: Vec<(Time, [u8; 32], Element)> = Vec::new();
-        for version in existing.iter().cloned().chain(added) {
+        let mut new = HashSet::new();
+        let before = existing.len();
+        for (at, version) in existing.iter().cloned().chain(added).enumerate() {
             let digest = fingerprint(&version, self.digests);
             if seen.insert(digest) {
+                if at >= before {
+                    new.insert(digest);
+                }
                 let time =
                     crate::model::time_of(&version, "LastModificationTime").unwrap_or(Time::EPOCH);
                 merged.push((time, digest, version));
+            }
+        }
+        if !self.tidy {
+            // Only a version that tells something that is not here yet is a
+            // reason to write the file, and not that it was there at another
+            // time as well.
+            if !new.is_empty() {
+                let known: HashSet<[u8; 32]> = existing
+                    .iter()
+                    .chain([&*entry])
+                    .map(|version| content(version, self.digests))
+                    .collect();
+                for (_, digest, version) in &merged {
+                    if new.contains(digest) && known.contains(&content(version, self.digests)) {
+                        new.remove(digest);
+                    }
+                }
+            }
+            if new.is_empty() {
+                return;
             }
         }
         merged.sort_by_key(|(time, ..)| *time);
@@ -584,13 +731,20 @@ impl History<'_> {
         newest_first.sort_by_key(|&at| std::cmp::Reverse((merged[at].0, merged[at].1)));
         let candidates: Vec<&Element> = merged.iter().map(|(.., version)| version).collect();
         let dropped = over_limits(entry, &candidates, &newest_first, self.limits, self.sizes);
+        let stays = |at: &usize| !dropped.contains(at);
+        let new_stays = merged
+            .iter()
+            .enumerate()
+            .any(|(at, (_, digest, _))| stays(&at) && new.contains(digest));
+        if !self.tidy && !new_stays {
+            return;
+        }
         let merged: Vec<Element> = merged
             .into_iter()
             .enumerate()
-            .filter(|(at, _)| !dropped.contains(at))
+            .filter(|(at, _)| stays(at))
             .map(|(_, (.., version))| version)
             .collect();
-
         if merged == existing {
             return;
         }
@@ -750,6 +904,13 @@ fn take_root(safe: &mut Safe) -> Option<(usize, Element)> {
 /// The target is changed in place; the source is only read. On an error the
 /// target is as it was.
 pub fn merge(target: &mut Safe, source: &Safe) -> Result<MergeResult, MergeError> {
+    merge_with(target, source, true)
+}
+
+/// [`merge`]. Without `tidy`, a history that the source adds nothing to stays
+/// as it is, so that the target counts as changed only if the source had
+/// something it lacks.
+fn merge_with(target: &mut Safe, source: &Safe, tidy: bool) -> Result<MergeResult, MergeError> {
     if target.version().major != source.version().major {
         // Times and attachments are stored differently, so elements cannot be
         // carried across as they are.
@@ -769,7 +930,7 @@ pub fn merge(target: &mut Safe, source: &Safe) -> Result<MergeResult, MergeError
 
     let document = target.document.clone();
     let inner = target.container.inner.clone();
-    let mut result = run(target, source, binaries, Tree::new(source_root));
+    let mut result = run(target, source, binaries, Tree::new(source_root), tidy);
     match &mut result {
         Ok(result) => {
             result.changed = target.document != document || target.container.inner != inner;
@@ -801,6 +962,7 @@ fn run(
     source: &Safe,
     mut binaries: Binaries,
     theirs: Tree,
+    tidy: bool,
 ) -> Result<MergeResult, MergeError> {
     let limits = target.history_limits();
     let before_refs = refs_in(&target.document.root);
@@ -1049,12 +1211,13 @@ fn run(
                 .adopt(target, &mut new_entry)
                 .map_err(MergeError::Attachment)?;
             // A copy from elsewhere may have its history out of order or
-            // over the limits of this safe. Put it right now, or merging
-            // the same file again would.
+            // over the limits of this safe. Put it right, since it is new here
+            // anyway.
             History {
                 digests: &binaries.digests,
                 limits,
                 sizes: &binaries.sizes,
+                tidy: true,
             }
             .combine(&mut new_entry, Vec::new());
             let parent = target_parent_for(source_item, &target_groups);
@@ -1083,6 +1246,7 @@ fn run(
             digests: &binaries.digests,
             limits,
             sizes: &binaries.sizes,
+            tidy,
         };
         let Kind::Entry(entry) = &mut ours.items[item].kind else {
             continue;

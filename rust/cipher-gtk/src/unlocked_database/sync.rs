@@ -41,6 +41,8 @@ pub struct State {
     watch: RefCell<Option<glib::SourceId>>,
     syncing: Cell<bool>,
     pending: RefCell<Option<Pending>>,
+    /// Changes were saved without anybody asking, and nothing was said.
+    saved_quietly: Cell<bool>,
     /// The problem that has been reported.
     announced: RefCell<Option<ProblemKind>>,
 }
@@ -248,6 +250,15 @@ impl UnlockedDatabase {
             Status::Locked => {}
             Status::Written | Status::Unchanged => {
                 let written = outcome.status == Status::Written;
+                let quietly = &self.imp().sync.saved_quietly;
+                // Whoever asks for a save wants to know that the changes are in
+                // the file, also if they were just saved without asking.
+                let saved = written || outcome.was_dirty || quietly.get();
+                quietly.set(if manual {
+                    false
+                } else {
+                    quietly.get() || written
+                });
                 if let Some(external) = &outcome.external {
                     let merged = outcome.was_dirty || external.contributed.changed;
                     let message = if merged {
@@ -258,9 +269,11 @@ impl UnlockedDatabase {
                     if self.window().is_some_and(|window| window.is_visible()) {
                         self.toast(&message);
                     }
-                } else if manual && written {
+                } else if outcome.dirty {
+                    // Neither would be true.
+                } else if manual && saved {
                     self.toast(&gettext("Safe saved"));
-                } else if manual && !outcome.was_dirty {
+                } else if manual {
                     self.toast(&gettext("No changes made"));
                 }
             }

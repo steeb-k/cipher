@@ -10,6 +10,24 @@ target is any different, and so needs saving. That can be so with nothing
 counted, or only `kept`: an older version that went into the history, or a
 deletion that was taken note of, is lost if it is not saved.
 
+## What counts as the same
+
+KeePassDX, KeePassXC and others write the whole safe in their own form when one
+entry changes. If that counted, every save on a phone would look like a change of
+every entry. So an entry is compared by what it says:
+
+- the order of its parts does not matter, except among parts of the same name and
+  key;
+- a part that is empty or has its default value is as good as absent: history,
+  colors, `OverrideURL`, tags, icon 0, `QualityCheck`, the standard fields and the
+  parts of `AutoType`;
+- times, booleans, colors and tags are compared by value and not by spelling;
+- `Protected` counts for the fields a user added. For the standard ones the
+  settings of the safe say it;
+- when it was last used and where it is are not part of it, as in Python.
+
+Anything else, and any element not known here, counts as a difference.
+
 ## Rules
 
 - **Versions.** Of two versions of an entry, the one with the later
@@ -103,6 +121,8 @@ rename that somebody changed back.
   at once. Python does it when the same file is merged a second time.
 - History is trimmed by size as well as by count.
 - An empty `History` element stays.
+- Python compares entries by their exact XML, so that a safe rewritten by
+  KeePassDX counts as changed throughout. See "What counts as the same".
 - Deletion records keep their elements, unknown ones included.
 
 ## Adopting a file changed elsewhere
@@ -111,6 +131,13 @@ rename that somebody changed back.
 in memory into it and returns the safe to carry on with, what memory added (if
 anything changed, it needs saving), and the error if the two could not be
 merged, in which case the file's safe is returned unchanged.
+
+Here the target is a file that needs no saving of its own accord, so a history
+is only touched if memory holds a version that says something the file does not.
+KeePassDX moves `LastModificationTime` when it moves an entry, into the recycle
+bin for one, and keeps no version. The same content from another time is
+therefore no news. `merge` itself still puts a history in order and within the
+limits, as Python does.
 
 ## Clocks
 

@@ -748,6 +748,9 @@ impl UnlockedDatabase {
             let parent = self.snapshot().get(open).and_then(|item| item.parent);
             self.close_page();
             self.browse(parent.unwrap_or_else(|| self.current_group()));
+            // A new entry is the last one unless sorted otherwise, and looks
+            // lost if the list shows its top.
+            self.panel().reveal(open);
         } else {
             self.browse_parent();
         }

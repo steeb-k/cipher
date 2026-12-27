@@ -193,6 +193,46 @@ when nothing is dirty.
   (issue #20), so is some entry, group or deletion, or one side has none.
   Recovery copies and changes to the file itself go by the root group alone.
 
+## When a changed file is written back
+
+After taking in a changed file, the session is dirty, and so gets saved, only if
+memory holds something the file lacks: an entry or group that no record deletes,
+a newer version or a later move, an older version with other content that is not
+in the history, a deletion record, an icon, custom data, or a setting changed
+here. A file that says the same in another form is taken as it is
+(see "What counts as the same" in [merge.md](merge.md)).
+
+This is more than thrift. A write that nobody needs goes to the server while the
+other device may still be saving. Seen with Nextcloud and KeePassDX, when each
+save on the phone was answered with one:
+
+- The phone deleted a second entry before the answer to the first was uploaded.
+  The desktop client found both sides changed and made a "conflicted copy" of
+  the answer, in which the second entry was still there.
+- The phone's upload met the desktop's and was refused (HTTP 423). It came later
+  and replaced what had been written in the meantime.
+
+Merging with memory cannot be left out, even with nothing unsaved. The phone
+replaces whatever the server has, so a file can arrive that lacks what was saved
+here before, and then memory is where it still is.
+
+## Conflicted copies
+
+If both the file and the server's version changed, the Nextcloud client renames
+the file to `<name> (conflicted copy <date> <time>).kdbx` and puts the server's
+version in its place. Syncthing makes a `<name>.sync-conflict-<date>-<time>-<id>.kdbx`.
+A session goes by the path, also through the document portal, so it takes in the
+new file, adds what it had saved before, and saves that. The file at the path
+ends up with the changes of both sides, and everything the copy holds is in it.
+
+The copy is from before the merge, so an entry that was deleted elsewhere can
+still be in it. Merging it (`merge_from`) does not bring that entry back, since
+the deletion is known by then. If no session was open when the conflict arose,
+merging the copy is the way to get at what only it has.
+
+The application neither looks for such copies nor removes them. In a Flatpak it
+cannot see them, because the document portal shows it the one file.
+
 ## Recovery copies at unlock
 
 Every recovery copy of the file is opened with the credentials and, if its root
@@ -296,7 +336,9 @@ pair of 3.1 safes stays 3.1.
 12. A file that is damaged while nothing is unsaved is reported and memory is
     set aside; Python shows a notification once.
 13. A file that turns out to be another safe is not merged.
-14. The file is always replaced as a whole. See "Storage" for where GIO does not.
+14. A file that KeePassDX saved is not written back unless something is missing
+    from it. Python does that from the second time on.
+15. The file is always replaced as a whole. See "Storage" for where GIO does not.
 
 ## Limits
 
@@ -320,8 +362,13 @@ pair of 3.1 safes stays 3.1.
 - An entry deleted by a program that records no deletion comes back.
 - Restoring an older version of the file while a session is unlocked is merged
   with what is in memory. Lock first when rolling a safe back.
-- KeePassXC rewrites entries in its own form when it saves. The merge takes that
-  for a change, so one more save, and once an extra history version of each
-  entry, follow a save by KeePassXC.
+- That a safe rewritten by another program needs no write is tested with files
+  of KeePassDX 4.6.3 only. KeePassXC rewrites entries too, and it has not been
+  tried whether these rules cover its form. Where they do not, one more save,
+  and once an extra history version of each entry, follow a save by KeePassXC.
+- A write that is needed can still meet a change made elsewhere at the same time,
+  and leave a conflicted copy.
+- A single old version that was removed from the history of an entry elsewhere
+  comes back from memory, since nothing records that.
 - Of two settings changes on two devices, this side's wins here if it was not
   yet in the file.
