@@ -7,6 +7,8 @@ Needs a nightly toolchain and `cargo install cargo-fuzz --locked`. From
     cargo +nightly fuzz run payload fuzz/corpus/payload -- -dict=fuzz/xml.dict -max_len=40000
     cargo +nightly fuzz run edits fuzz/corpus/edits -- -dict=fuzz/xml.dict -max_len=40000
     cargo +nightly fuzz run session fuzz/corpus/session -- -max_len=120
+    cargo +nightly fuzz run browser fuzz/corpus/browser -- -timeout=20
+    cargo +nightly fuzz run icon fuzz/corpus/icon -- -max_len=20000
 
 - `file` takes whole files. It puts the header hash of KDBX 4 right first, so
   that changed KDF parameters are looked at. Use small safes as seeds.
@@ -25,3 +27,9 @@ Needs a nightly toolchain and `cargo install cargo-fuzz --locked`. From
   every password that was said to be saved or set aside has to be in the file,
   in a copy or in a session. `tests/session_faults.rs` runs the same model with
   random bytes.
+- `browser` talks to `Connection::handle` as two clients, one paired and one that
+  knows everything but the key: raw messages, sealed requests with any fields,
+  saves that fail, locking. No panic, no password for the second client, nothing
+  left in the safe of a request that was answered with an error.
+- `icon` takes a page and an image from a site. Use small images of every kind
+  as seeds.

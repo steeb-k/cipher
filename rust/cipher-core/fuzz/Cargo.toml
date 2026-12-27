@@ -20,6 +20,9 @@ cipher = { version = "0.5", features = ["block-padding", "alloc"] }
 flate2 = "1"
 hmac = "0.13"
 sha2 = "0.11"
+base64 = "0.22"
+getrandom = "0.4"
+serde_json = "1"
 
 [[bin]]
 name = "file"
@@ -45,6 +48,20 @@ bench = false
 [[bin]]
 name = "session"
 path = "fuzz_targets/session.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "browser"
+path = "fuzz_targets/browser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "icon"
+path = "fuzz_targets/icon.rs"
 test = false
 doc = false
 bench = false

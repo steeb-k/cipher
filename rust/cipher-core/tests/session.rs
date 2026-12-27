@@ -906,3 +906,116 @@ fn a_session_can_move_between_threads() {
     fn send<T: Send>() {}
     send::<Session<FileStorage>>();
 }
+
+/// Adds an entry through `edit_and_save`.
+fn add_and_save(session: &mut TestSession, title: &str) -> Status {
+    session
+        .edit_and_save(|safe| {
+            let root = root(safe);
+            safe.add_entry(root, title, "user", "first").unwrap();
+            true
+        })
+        .status
+}
+
+#[test]
+fn a_change_that_cannot_be_saved_leaves_no_trace() {
+    let directory = Directory::new("no-trace");
+    let path = directory.path("safe.kdbx");
+    create(&path, &["old"]);
+    let mut session = session(&path);
+    assert_eq!(add_and_save(&mut session, "first"), Status::Written);
+
+    let faults = session.storage().faults.clone();
+    faults.lock().unwrap().fail_replace = true;
+    let revision = session.revision();
+    let Status::Failed(problem) = add_and_save(&mut session, "failed") else {
+        panic!("saved");
+    };
+    assert!(matches!(problem.kind, ProblemKind::WriteFailed(..)));
+    assert_eq!(problem.recovery, None);
+    assert_eq!(session_titles(&session), ["first", "old"]);
+    assert!(session.revision() > revision);
+    assert!(!session.is_dirty());
+    assert_eq!(session.problem(), None);
+    assert!(recoveries(&session).is_empty());
+
+    // Nor does it come back later.
+    faults.lock().unwrap().fail_replace = false;
+    assert_eq!(session.save().status, Status::Unchanged);
+    assert_eq!(add_and_save(&mut session, "second"), Status::Written);
+    assert_eq!(titles(&on_disk(&path)), ["first", "old", "second"]);
+}
+
+#[test]
+fn what_the_file_brought_is_not_lost_with_a_change_that_failed() {
+    let directory = Directory::new("no-trace-external");
+    let path = directory.path("safe.kdbx");
+    create(&path, &["old"]);
+    let mut session = session(&path);
+    let other = path.clone();
+    // Another device writes in the last moment, and then the disk is full.
+    let faults = session.storage().faults.clone();
+    let failing = faults.clone();
+    faults.lock().unwrap().before_check = Some(Box::new(move || {
+        let mut safe = on_disk(&other);
+        let top = root(&safe);
+        safe.add_entry(top, "theirs", "user", "x").unwrap();
+        write_safe(&other, &mut safe);
+        failing.lock().unwrap().fail_replace = true;
+    }));
+    assert!(matches!(
+        add_and_save(&mut session, "failed"),
+        Status::Failed(_)
+    ));
+    assert_eq!(session_titles(&session), ["old"]);
+    faults.lock().unwrap().fail_replace = false;
+    session.poll();
+    assert_eq!(session_titles(&session), ["old", "theirs"]);
+    assert_eq!(add_and_save(&mut session, "next"), Status::Written);
+    assert_eq!(titles(&on_disk(&path)), ["next", "old", "theirs"]);
+}
+
+#[test]
+fn unsaved_changes_of_the_user_survive_a_change_that_failed() {
+    let directory = Directory::new("no-trace-dirty");
+    let path = directory.path("safe.kdbx");
+    create(&path, &["old"]);
+    let mut session = session(&path);
+    add(&mut session, "mine");
+    session.storage().faults.lock().unwrap().fail_replace = true;
+    // Not even tried: what is there cannot be saved.
+    let status = session.edit_and_save(|_| panic!("changed")).status;
+    assert!(matches!(status, Status::Failed(_)));
+    assert!(session.is_dirty() && session.problem().is_some());
+    assert_eq!(session_titles(&session), ["mine", "old"]);
+    assert_eq!(recoveries(&session).len(), 1);
+
+    session.storage().faults.lock().unwrap().fail_replace = false;
+    // Undone if it says so, whatever it did.
+    let report = session.edit_and_save(|safe| {
+        let root = root(safe);
+        safe.add_entry(root, "half", "", "").unwrap();
+        false
+    });
+    assert_eq!(report.status, Status::Unchanged);
+    assert_eq!(session_titles(&session), ["mine", "old"]);
+    assert_eq!(titles(&on_disk(&path)), ["mine", "old"]);
+    assert!(!session.is_dirty() && recoveries(&session).is_empty());
+}
+
+#[test]
+fn a_change_that_may_be_in_the_file_stays() {
+    let directory = Directory::new("no-trace-landed");
+    let path = directory.path("safe.kdbx");
+    create(&path, &["old"]);
+    let mut session = session(&path);
+    session.storage().faults.lock().unwrap().unconfirmed = true;
+    assert!(matches!(
+        add_and_save(&mut session, "maybe"),
+        Status::Failed(_)
+    ));
+    assert_eq!(session_titles(&session), ["maybe", "old"]);
+    assert_eq!(titles(&on_disk(&path)), ["maybe", "old"]);
+    assert!(session.problem().is_some());
+}

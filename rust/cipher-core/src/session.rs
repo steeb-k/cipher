@@ -247,6 +247,7 @@ impl Seen {
 
 /// A version of the file that could not be taken in, so that it is not
 /// decrypted again every time the file is looked at.
+#[derive(Clone)]
 struct Rejected {
     seen: Seen,
     kind: ProblemKind,
@@ -465,6 +466,27 @@ impl Open {
             unread: Vec::new(),
             reloads: 0,
             exit: None,
+        }
+    }
+
+    /// The same state again, to go back to.
+    fn snapshot(&self) -> Self {
+        Self {
+            safe: self.safe.duplicate(),
+            file_credentials: self.file_credentials.clone(),
+            file_settings: self.file_settings,
+            baseline: self.baseline.clone(),
+            rejected: self.rejected.clone(),
+            dirty: self.dirty,
+            wrote: self.wrote,
+            landed: self.landed,
+            gave_up: self.gave_up,
+            recovery: self.recovery.clone(),
+            recovery_current: self.recovery_current,
+            merged_copies: self.merged_copies.clone(),
+            unread: self.unread.clone(),
+            reloads: self.reloads,
+            exit: self.exit.clone(),
         }
     }
 
@@ -1205,6 +1227,71 @@ impl<S: Storage> Session<S> {
             open.memory_changed();
         }
         Some(result)
+    }
+
+    /// Change the safe and write it, or leave no trace of the change, for
+    /// someone who is told at once whether it was saved and does not expect it
+    /// to be saved later after all. `change` returns whether there is
+    /// something to save; if not, whatever it did is undone.
+    ///
+    /// What was changed before is saved first, and if that fails nothing else
+    /// is done. The report says how it went. After a failure memory is as it
+    /// was, the change is in no recovery copy, and there is no
+    /// [`problem`](Self::problem) to solve. The one exception is
+    /// [`ProblemKind::Unverified`] and whatever else goes wrong once the file
+    /// was replaced: the change may be in the file then, so it stays.
+    pub fn edit_and_save(&mut self, change: impl FnOnce(&mut Safe) -> bool) -> Report {
+        let first = self.save();
+        if matches!(first.status, Status::Failed(_) | Status::Locked) {
+            return first;
+        }
+        let Some(before) = self.unlocked().map(|open| open.snapshot()) else {
+            return Report::locked();
+        };
+        let mut external = first.external;
+        if self.edit(change) != Some(true) {
+            if self.is_dirty() {
+                self.go_back(before);
+            }
+            return Report {
+                status: Status::Unchanged,
+                external,
+            };
+        }
+        let mut report = self.save();
+        let landed = self.open.as_ref().is_some_and(|open| open.landed);
+        if let (Status::Failed(problem), false) = (&mut report.status, landed) {
+            // What was taken in from the file is given up too, and taken in
+            // again the next time it is looked at.
+            self.go_back(before);
+            self.problem = None;
+            problem.recovery = None;
+            problem.recovery_error = None;
+        } else if let Some(changes) = report.external.take() {
+            note(&mut external, changes);
+        }
+        report.external = external;
+        report
+    }
+
+    fn go_back(&mut self, mut before: Open) {
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        // The safe in memory is another object, whatever is in it.
+        before.reloads = open.reloads + 1;
+        let given_up = std::mem::replace(open, before);
+        if let Some((name, written)) = given_up.recovery {
+            let ours = open.recovery.as_ref().map(|(name, _)| name) != Some(&name);
+            if ours
+                && self
+                    .storage
+                    .read_copy(&name)
+                    .is_ok_and(|bytes| digest(&bytes) == written)
+            {
+                let _ = self.storage.remove_copy(&name);
+            }
+        }
     }
 
     fn report(

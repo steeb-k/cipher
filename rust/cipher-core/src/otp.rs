@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! The one-time password field, with the URIs that pyotp reads and writes.
-//! Codes are not computed here.
+//! Codes are computed in `code.rs`.
 
 use zeroize::Zeroizing;
 
 /// Percent-encode everything but letters, digits, `_.-~` and `also`.
-fn quote(text: &str, also: &str) -> String {
+pub(crate) fn quote(text: &str, also: &str) -> String {
     text.bytes()
         .map(|byte| {
             let c = char::from(byte);
@@ -18,7 +18,7 @@ fn quote(text: &str, also: &str) -> String {
         .collect()
 }
 
-fn unquote(text: &str) -> Zeroizing<String> {
+pub(crate) fn unquote(text: &str) -> Zeroizing<String> {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut at = 0;
@@ -42,7 +42,7 @@ fn unquote(text: &str) -> Zeroizing<String> {
     Zeroizing::new(String::from_utf8_lossy(&out).into_owned())
 }
 
-const SCHEME: &str = "otpauth://";
+pub(crate) const SCHEME: &str = "otpauth://";
 
 /// Where the value of the `secret` parameter is in a URI.
 fn secret_range(uri: &str) -> Option<std::ops::Range<usize>> {

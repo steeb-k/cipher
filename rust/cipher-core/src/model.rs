@@ -302,35 +302,73 @@ impl Safe {
         format!("{{REF:{field}@I:{}}}", id.hex())
     }
 
-    /// Replace field references by what they refer to. `None` if one refers
-    /// to nothing, or if they go around in circles.
+    /// Replace the field references in a value, as KeePass writes and reads
+    /// them: `{REF:P@I:UUID}`, in either case. `None` if one refers to nothing
+    /// or they go around in a circle. The rules are in `docs/references.md`.
     pub fn dereference(&self, value: &str) -> Option<Zeroizing<String>> {
-        let mut value = Zeroizing::new(value.to_owned());
-        for _ in 0..16 {
-            let Some(start) = find_reference(&value) else {
-                return Some(value);
-            };
-            let (range, wanted, searched, sought) = start;
-            let entry = self.entries().find(|entry| match searched {
-                'I' => Uuid::from_hex(&sought).is_some_and(|id| entry.uuid() == Some(id)),
-                _ => key_of(searched)
-                    .and_then(|key| entry.field(key))
-                    .is_some_and(|text| *text == sought),
-            })?;
-            let found = match wanted {
+        let mut out = Zeroizing::new(String::new());
+        let mut left = MAX_REFERENCES;
+        self.expand(value, MAX_REFERENCE_DEPTH, &mut left, &mut out)?;
+        Some(out)
+    }
+
+    fn expand(
+        &self,
+        value: &str,
+        depth: usize,
+        left: &mut usize,
+        out: &mut Zeroizing<String>,
+    ) -> Option<()> {
+        let mut rest = value;
+        while let Some(reference) = find_reference(rest) {
+            *left = left.checked_sub(1)?;
+            let entry = self.referred(reference.searched, reference.text)?;
+            let found = match reference.wanted {
                 'I' => Zeroizing::new(entry.uuid()?.hex()),
-                _ => entry.field(key_of(wanted)?).unwrap_or_default(),
+                wanted => entry.field(key_of(wanted)?).unwrap_or_default(),
             };
-            let reference = value[range].to_owned();
-            value = Zeroizing::new(value.replace(&reference, &found));
-            if value.len() > 1 << 20 {
-                return None;
-            }
+            append(out, &rest[..reference.range.start])?;
+            self.expand(&found, depth.checked_sub(1)?, left, out)?;
+            rest = &rest[reference.range.end..];
         }
-        None
+        append(out, rest)
+    }
+
+    /// The first entry with this text in a field: the same text if there is
+    /// such an entry, or else one it occurs in, whatever the case.
+    fn referred(&self, searched: char, text: &str) -> Option<EntryRef<'_>> {
+        if searched == 'I' {
+            return self.entry(Uuid::from_hex(text)?);
+        }
+        let find = |matches: &dyn Fn(&str) -> bool| {
+            self.entries().find(|entry| {
+                let has = |key: &str| entry.field(key).is_some_and(|value| matches(&value));
+                match key_of(searched) {
+                    Some(key) => has(key),
+                    None => entry.attribute_keys().iter().any(|key| has(key)),
+                }
+            })
+        };
+        let lower = text.to_lowercase();
+        find(&|value| value == text)
+            .or_else(|| find(&|value| value.to_lowercase().contains(&lower)))
     }
 }
 
+/// How many references one value may lead to, and how far they may lead on.
+const MAX_REFERENCES: usize = 1000;
+const MAX_REFERENCE_DEPTH: usize = 12;
+const MAX_REFERENCE_TEXT: usize = 1 << 20;
+
+fn append(out: &mut Zeroizing<String>, text: &str) -> Option<()> {
+    if out.len() + text.len() > MAX_REFERENCE_TEXT {
+        return None;
+    }
+    out.push_str(text);
+    Some(())
+}
+
+/// The field a letter stands for. `O`, any other field, has none.
 fn key_of(letter: char) -> Option<&'static str> {
     Some(match letter {
         'T' => "Title",
@@ -342,31 +380,42 @@ fn key_of(letter: char) -> Option<&'static str> {
     })
 }
 
+struct Reference<'a> {
+    range: std::ops::Range<usize>,
+    wanted: char,
+    searched: char,
+    text: &'a str,
+}
+
+/// Whether [`Safe::dereference`] would replace something in this text.
+pub(crate) fn has_reference(text: &str) -> bool {
+    find_reference(text).is_some()
+}
+
 /// The first `{REF:x@y:z}` in a text.
-fn find_reference(text: &str) -> Option<(std::ops::Range<usize>, char, char, String)> {
-    for (start, _) in text.match_indices("{REF:") {
-        let rest = &text[start + 5..];
-        let mut chars = rest.chars();
-        let (Some(wanted), Some('@'), Some(searched), Some(':')) =
-            (chars.next(), chars.next(), chars.next(), chars.next())
-        else {
-            continue;
-        };
-        if !"TUPANI".contains(wanted) || !"TUPANI".contains(searched) {
-            continue;
+fn find_reference(text: &str) -> Option<Reference<'_>> {
+    const LENGTH: usize = "{REF:x@y:".len();
+    text.match_indices('{').find_map(|(start, _)| {
+        let head = text.as_bytes().get(start..start + LENGTH)?;
+        let (wanted, searched) = (head[5].to_ascii_uppercase(), head[7].to_ascii_uppercase());
+        let is_one = head[..5].eq_ignore_ascii_case(b"{REF:")
+            && b"TUPANI".contains(&wanted)
+            && head[6] == b'@'
+            && b"TUPANIO".contains(&searched)
+            && head[8] == b':';
+        if !is_one {
+            return None;
         }
-        let tail = chars.as_str();
-        if let Some(end) = tail.find('}').filter(|&end| end > 0) {
-            let length = text.len() - start - tail.len() + end + 1;
-            return Some((
-                start..start + length,
-                wanted,
-                searched,
-                tail[..end].to_owned(),
-            ));
-        }
-    }
-    None
+        // All of the head is ASCII, so this is on a character boundary.
+        let tail = &text[start + LENGTH..];
+        let end = tail.find('}').filter(|&end| end > 0)?;
+        Some(Reference {
+            range: start..start + LENGTH + end + 1,
+            wanted: char::from(wanted),
+            searched: char::from(searched),
+            text: &tail[..end],
+        })
+    })
 }
 
 /// What entries and groups have in common.

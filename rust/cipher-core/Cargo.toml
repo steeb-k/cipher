@@ -27,12 +27,28 @@ sha2 = "0.11"
 twofish = { version = "0.8", features = ["zeroize"] }
 zeroize = "1.8"
 
+# One-time passwords and the breach check. See src/code.rs and src/audit.rs.
+sha1 = "0.11"
+# Password strength, the same scores as the Python application's.
+zxcvbn = { version = "3", default-features = false }
+# Matching URLs, sorting titles. The public suffix list is compiled into psl.
+url = "2"
+psl = "2"
+unicode-normalization = "0.1"
+# Favicons, decoded and written as PNG. See src/favicon.rs.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "ico", "webp"] }
+# The browser protocol. See src/browser/crypto.rs.
+serde_json = "1"
+serde = { version = "1", default-features = false }
+crypto_box = { version = "0.9.1", default-features = false, features = ["alloc", "salsa20"] }
+# Already there for crypto_box; to refuse public keys of small order.
+curve25519-dalek = { version = "4", default-features = false }
+
 # Exchanging two files in one step. See src/storage.rs.
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
-serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 toml = "0.9"
 # Only to cross-check what this crate writes against another reader.

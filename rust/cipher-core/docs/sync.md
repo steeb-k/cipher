@@ -97,6 +97,8 @@ whatever call and whether or not that call succeeded.
 | `poll`, `refresh`, file changed | Dirty | Dirty (merged) | Nothing |
 | `poll`, `refresh`, file cannot be taken in | | the same, problem | Recovery copy if Dirty or Wrote, or the file is damaged |
 | `save` | Clean, file unchanged | Clean | Nothing |
+| `edit_and_save` | Clean, Dirty | Clean | The file |
+| `edit_and_save`, failed | Clean, Dirty | As before the call, unless the file was already replaced | Pending changes, as `save` does |
 | `save` | Dirty | Clean | The file |
 | `save` | Dirty | Dirty, problem | See "When a save fails" |
 | `overwrite` | Clean, Dirty | Clean | The file, after a "replaced" copy of what could not be taken in |
@@ -114,6 +116,13 @@ reading through it does not. It refuses `Safe::set_credentials`: only
 `change_credentials` checks that a hardware response belongs to the seed the
 file is written with, and the wrong one locks everybody out. Everything else on
 a locked session does nothing and says so.
+
+`edit_and_save` is for a change that somebody else asked for and is told about,
+such as a login from the browser. Changes that were pending are saved first. If
+the new one cannot be saved it is taken out of memory again, with the recovery
+copy that held it, so that it is not saved later without anyone knowing. If the
+file was replaced and only the check of it failed, the change may be in the file
+and stays.
 
 ## Saving
 
