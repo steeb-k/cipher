@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Skeleton of `gsecrets/widgets/references_dialog.py`: template bindings only, no behavior.
+//! `gsecrets/widgets/references_dialog.py`. References to the open entry.
 use adw::prelude::*;
 use adw::subclass::prelude::*;
-use gtk::glib;
+use cipher_core::Uuid;
+use gtk::{gio, glib};
+
+use crate::unlocked_database::UnlockedDatabase;
 
 mod imp {
     use super::*;
@@ -22,6 +25,9 @@ mod imp {
         pub _uuid_label: TemplateChild<gtk::Label>,
         #[template_child]
         pub _uuid_popover: TemplateChild<gtk::Popover>,
+
+        pub database: glib::WeakRef<UnlockedDatabase>,
+        pub id: std::cell::Cell<Option<Uuid>>,
     }
 
     #[glib::object_subclass]
@@ -51,7 +57,11 @@ mod imp {
             _y: f64,
             page: &super::ReferencesDialog,
         ) {
-            crate::handler_called(page, "_open_codes_popover");
+            crate::record_call(page, "_open_codes_popover");
+            if page.is_mapped() {
+                page.imp()._uuid_popover.popdown();
+                page.imp()._codes_popover.popup();
+            }
         }
 
         #[template_callback]
@@ -62,7 +72,11 @@ mod imp {
             _y: f64,
             page: &super::ReferencesDialog,
         ) {
-            crate::handler_called(page, "_open_uuid_popover");
+            crate::record_call(page, "_open_uuid_popover");
+            if page.is_mapped() {
+                page.imp()._codes_popover.popdown();
+                page.imp()._uuid_popover.popup();
+            }
         }
 
         #[template_callback]
@@ -71,7 +85,10 @@ mod imp {
             _position: gtk::EntryIconPosition,
             page: &super::ReferencesDialog,
         ) {
-            crate::handler_called(page, "_on_copy_secondary_button_clicked");
+            crate::record_call(page, "_on_copy_secondary_button_clicked");
+            if let Some(database) = page.imp().database.upgrade() {
+                database.send_to_clipboard(&page.imp()._reference_entry.text(), "");
+            }
         }
     }
 
@@ -97,4 +114,38 @@ glib::wrapper! {
     pub struct ReferencesDialog(ObjectSubclass<imp::ReferencesDialog>)
         @extends adw::Dialog, gtk::Widget,
         @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget, gtk::ShortcutManager;
+}
+
+impl ReferencesDialog {
+    pub fn new(database: &UnlockedDatabase, id: Uuid) -> Self {
+        let dialog: Self = glib::Object::new();
+        dialog.imp().database.set(Some(database));
+        dialog.imp().id.set(Some(id));
+
+        let group = gio::SimpleActionGroup::new();
+        for property in ['U', 'N', 'A', 'P', 'T'] {
+            let action = gio::SimpleAction::new(&property.to_string(), None);
+            let weak = dialog.downgrade();
+            action.connect_activate(move |_, _| {
+                if let Some(dialog) = weak.upgrade() {
+                    dialog.show_reference(property);
+                }
+            });
+            group.add_action(&action);
+        }
+        dialog.insert_action_group("reference", Some(&group));
+        dialog.show_reference('P');
+        dialog
+    }
+
+    fn show_reference(&self, property: char) {
+        let imp = self.imp();
+        let Some(id) = imp.id.get() else {
+            return;
+        };
+        imp._property_popover_button
+            .set_label(&property.to_string());
+        imp._reference_entry
+            .set_text(&cipher_core::Safe::reference(id, property));
+    }
 }

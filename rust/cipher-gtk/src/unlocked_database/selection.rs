@@ -1,0 +1,218 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Selection mode (`selection_manager.py`).
+
+use adw::prelude::*;
+use adw::subclass::prelude::*;
+use cipher_core::Uuid;
+use gettextrs::{gettext, ngettext};
+
+use super::UnlockedDatabase;
+use crate::element::Element;
+
+impl UnlockedDatabase {
+    pub(super) fn on_selection_mode_changed(&self) {
+        if !self.is_live() {
+            return;
+        }
+        let imp = self.imp();
+        let active = self.selection_mode();
+        imp._selection_mode_action_bar.set_revealed(active);
+        if active {
+            imp.headerbar_stack
+                .set_visible_child(&*imp._selection_mode_headerbar);
+        } else {
+            if let Some(headerbar) = imp.headerbar.get() {
+                imp.headerbar_stack.set_visible_child(headerbar);
+            }
+            self.clear_selection();
+        }
+        let elements: Vec<Element> = imp.elements.borrow().values().cloned().collect();
+        for element in elements {
+            element.set_selection_mode(active);
+        }
+        self.update_selection();
+    }
+
+    /// A right click on a row.
+    pub fn secondary_press(&self, element: &Element) {
+        self.start_lock_timer();
+        if self.selection_mode() {
+            element.set_selected(!element.selected());
+        } else {
+            self.set_selection_mode(true);
+            element.set_selected(true);
+        }
+    }
+
+    /// A long press on a row, on a touch screen.
+    pub fn long_press(&self, element: &Element) {
+        self.set_selection_mode(true);
+        element.set_selected(!element.selected());
+    }
+
+    pub(super) fn on_element_selected(&self, element: &Element) {
+        self.start_lock_timer();
+        let id = element.id();
+        {
+            let mut selected = self.imp().selected.borrow_mut();
+            selected.retain(|other| *other != id);
+            if element.selected() {
+                selected.push(id);
+            }
+        }
+        self.update_selection();
+    }
+
+    pub(super) fn update_selection(&self) {
+        let imp = self.imp();
+        let n = imp.selected.borrow().len();
+        let cutting = !imp.cut.borrow().is_empty();
+        imp._selection_mode_title.set_title(&if n == 0 {
+            gettext("Select Items")
+        } else {
+            ngettext("{} Selected", "{} Selected", n as u32).replace("{}", &n.to_string())
+        });
+        imp._clear_selection_button.set_sensitive(n > 0 || cutting);
+        imp._delete_selection_button
+            .set_sensitive(n > 0 && !cutting);
+        imp._cut_selection_button.set_sensitive(n > 0);
+        let button = if cutting {
+            &imp._paste_selection_button
+        } else {
+            &imp._cut_selection_button
+        };
+        imp._cut_paste_button_stack.set_visible_child(&**button);
+    }
+
+    pub(super) fn clear_selection(&self) {
+        let imp = self.imp();
+        imp.cut.borrow_mut().clear();
+        let elements: Vec<Element> = imp.elements.borrow().values().cloned().collect();
+        for element in elements {
+            element.set_cut(false);
+            element.set_selected(false);
+        }
+        imp.selected.borrow_mut().clear();
+        self.update_selection();
+    }
+
+    /// Selects everything listed, or nothing.
+    pub(super) fn select_all(&self, all: bool) {
+        if !self.selection_mode() {
+            return;
+        }
+        let store = self.panel().store();
+        let listed: Vec<Element> = (0..store.n_items())
+            .filter_map(|i| store.item(i).and_downcast())
+            .collect();
+        for element in listed {
+            element.set_selected(all);
+        }
+    }
+
+    pub(super) fn delete_selection(&self) {
+        if !self.is_live() {
+            return;
+        }
+        let snapshot = self.snapshot();
+        let selected = self.imp().selected.borrow().clone();
+        // A group that holds the one being looked at.
+        if selected
+            .iter()
+            .any(|id| snapshot.is_inside(self.current_group(), *id))
+        {
+            self.toast(&gettext(
+                "Operation aborted: deleting currently active group",
+            ));
+            return;
+        }
+        let permanent = |id: Uuid| {
+            snapshot
+                .recycle_bin
+                .is_some_and(|bin| snapshot.is_inside(id, bin))
+        };
+        let mixed =
+            selected.iter().any(|id| permanent(*id)) && selected.iter().any(|id| !permanent(*id));
+
+        // Entries first, so that each is recycled on its own, as in Python.
+        let mut elements: Vec<(Uuid, Uuid, bool)> = selected
+            .iter()
+            .filter_map(|id| {
+                let item = snapshot.get(*id)?;
+                Some((*id, item.parent?, item.is_group))
+            })
+            .collect();
+        elements.sort_by_key(|(_, _, is_group)| *is_group);
+        let elements: Vec<(Uuid, Uuid)> = elements.iter().map(|(a, b, _)| (*a, *b)).collect();
+
+        let weak = self.downgrade();
+        let delete = move || {
+            let Some(page) = weak.upgrade() else {
+                return;
+            };
+            if page.open_id().is_some_and(|open| {
+                elements
+                    .iter()
+                    .any(|(id, _)| page.snapshot().is_inside(open, *id))
+            }) {
+                page.close_page();
+            }
+            page.delete_elements(elements.clone());
+            page.clear_selection();
+        };
+        if !mixed {
+            delete();
+            return;
+        }
+        let dialog = adw::AlertDialog::new(
+            Some(&gettext("Warning")),
+            Some(&gettext(
+                "You are deleting elements in the trash bin, these deletions cannot be undone.",
+            )),
+        );
+        dialog.add_response("cancel", &gettext("_Cancel"));
+        dialog.add_response("delete", &gettext("_Delete"));
+        dialog.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
+        dialog.connect_response(Some("delete"), move |_, _| delete());
+        dialog.present(Some(self));
+    }
+
+    pub(super) fn cut_selection(&self) {
+        let imp = self.imp();
+        let selected = imp.selected.borrow().clone();
+        for id in &selected {
+            if let Some(element) = self.element(*id) {
+                element.set_cut(true);
+            }
+        }
+        imp.cut.replace(selected);
+        self.update_selection();
+    }
+
+    pub(super) fn paste_selection(&self) {
+        if !self.is_live() {
+            return;
+        }
+        let snapshot = self.snapshot();
+        let cut = self.imp().cut.borrow().clone();
+        let destination = self.current_group();
+        if cut.iter().any(|id| snapshot.is_inside(destination, *id)) {
+            self.toast(&gettext("Operation aborted: moving currently active group"));
+            self.clear_selection();
+            return;
+        }
+        let done = self.edit(move |safe| {
+            for id in cut {
+                safe.move_to(id, destination)?;
+            }
+            Ok(())
+        });
+        let weak = self.downgrade();
+        self.spawn(async move {
+            if let (Some(()), Some(page)) = (done.await, weak.upgrade()) {
+                page.toast(&gettext("Move completed"));
+            }
+        });
+        self.clear_selection();
+    }
+}

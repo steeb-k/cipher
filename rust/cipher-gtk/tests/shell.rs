@@ -369,6 +369,22 @@ fn actions_and_accelerators(app: &adw::Application) {
     assert_eq!(application::windows(app).len(), 2);
 }
 
+/// For states that the Python application does not show.
+const NEW_STRINGS: &[&str] = &[
+    "The safe is locked and holds changes that could not be saved. Unlock it to save them or a copy of them.",
+    "The last changes could not be saved in the safe\u{2019}s file. They were set aside as {name} and are taken up again when the safe is unlocked with the same password.",
+    "Changes that were set aside earlier need another password and were not taken up",
+    "This safe\u{2019}s file is damaged",
+    "This file is not a safe that Cipher can open",
+    // Keeping, removing or replacing the parts of the key.
+    "In use, and kept unless you replace or remove it",
+    "Will be removed when you apply the changes",
+    "Remove the Password?",
+    "No new password was entered. Without a password, anyone who has the keyfile can open this safe.",
+    "_Remove Password",
+    "_Keep Password",
+];
+
 /// Every literal passed to `gettext` is a msgid of the Python application, so
 /// that the translations apply.
 fn msgids_match_python(_app: &adw::Application) {
@@ -376,9 +392,13 @@ fn msgids_match_python(_app: &adw::Application) {
 import ast, pathlib, sys
 for path in pathlib.Path(sys.argv[1]).rglob("*.py"):
     for node in ast.walk(ast.parse(path.read_text())):
-        if (isinstance(node, ast.Call) and getattr(node.func, "id", "") == "_"
-                and node.args and isinstance(node.args[0], ast.Constant)):
-            sys.stdout.buffer.write(node.args[0].value.encode() + b"\0")
+        if not isinstance(node, ast.Call):
+            continue
+        name = getattr(node.func, "id", "")
+        wanted = {"_": 1, "ngettext": 2}.get(name, 0)
+        for arg in node.args[:wanted]:
+            if isinstance(arg, ast.Constant):
+                sys.stdout.buffer.write(arg.value.encode() + b"\0")
 "#;
     let output = Command::new("python3")
         .args(["-I", "-c", script])
@@ -418,9 +438,13 @@ for path in pathlib.Path(sys.argv[1]).rglob("*.py"):
             let Some(end) = literal.find('"') else {
                 continue;
             };
-            let msgid = literal[..end].replace("\\u{2019}", "\u{2019}");
+            let msgid = literal[..end]
+                .replace("\\u{2019}", "\u{2019}")
+                .replace("\\u{201c}", "\u{201c}")
+                .replace("\\u{201d}", "\u{201d}")
+                .replace("\\n", "\n");
             checked += 1;
-            if !python.contains(&msgid) {
+            if !python.contains(&msgid) && !NEW_STRINGS.contains(&msgid.as_str()) {
                 missing.push(msgid);
             }
         }
@@ -1005,8 +1029,8 @@ fn new_safe(app: &adw::Application) {
     std::fs::write(&path, b"something older").unwrap();
     window.create_database_in_window(&path);
     wait_until("the create page", || window.view() == View::CreateDatabase);
-    let stock = std::fs::read(format!("{ROOT}/data/database.kdbx")).unwrap();
-    assert_eq!(std::fs::read(&path).unwrap(), stock);
+    // Nothing is written before there is a password for it.
+    assert_eq!(std::fs::read(&path).unwrap(), b"something older");
 
     let page = window.create_page().unwrap();
     let rows = all::<adw::PasswordEntryRow>(&page);
@@ -1143,6 +1167,14 @@ impl FakeSafe {
 }
 
 impl UnlockedSafe for FakeSafe {
+    fn is_busy(&self) -> bool {
+        false
+    }
+
+    fn when_idle(&self, done: Box<dyn FnOnce()>) {
+        done();
+    }
+
     fn path(&self) -> PathBuf {
         self.path.clone()
     }

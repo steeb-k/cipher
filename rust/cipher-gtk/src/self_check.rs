@@ -268,6 +268,7 @@ fn check_template(
     let host = host_window(app);
     present(&widget, &host, ui, failures);
 
+    crate::RECORD_CALLS.set(true);
     crate::HANDLER_CALLS.with_borrow_mut(Vec::clear);
     let mut objects = Vec::new();
     collect_objects(&widget, &mut objects);

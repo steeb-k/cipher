@@ -15,11 +15,13 @@ pub mod color_widget;
 pub mod config;
 pub mod config_manager;
 pub mod create_database;
+pub mod element;
 pub mod entry_page;
 pub mod entry_row;
 pub mod group_page;
 pub mod group_row;
 pub mod i18n;
+pub mod icons;
 pub mod logging;
 pub mod passphrase_generator;
 pub mod password_generator;
@@ -54,6 +56,11 @@ pub fn init() {
 
 /// `main` of `gsecrets/main.py.in`, plus `--self-check`.
 pub fn run() -> ExitCode {
+    // The message of a panic can quote what it tripped over.
+    std::panic::set_hook(Box::new(|info| {
+        let place = info.location().map(ToString::to_string).unwrap_or_default();
+        eprintln!("Internal error at {place}");
+    }));
     init();
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|arg| arg == "--self-check") {
@@ -93,6 +100,9 @@ pub(crate) fn word_list() -> String {
 /// Records that a template signal handler or a class action ran. The
 /// self-check reads this back to prove that each one is really connected.
 pub(crate) fn record_call(page: &impl IsA<glib::Object>, name: &str) {
+    if !RECORD_CALLS.get() {
+        return;
+    }
     let class = page.type_().name();
     HANDLER_CALLS.with_borrow_mut(|calls| calls.push((class, name.into())));
 }
@@ -112,6 +122,8 @@ pub(crate) fn action_activated(page: &impl IsA<glib::Object>, name: &str) {
 }
 
 thread_local! {
+    /// Only for the self-check: the list grows with every key typed.
+    pub(crate) static RECORD_CALLS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(crate) static HANDLER_CALLS: std::cell::RefCell<Vec<(&'static str, String)>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }

@@ -688,3 +688,52 @@ fn files_of_a_running_save_are_left_alone() {
     assert!(storage.copies(CopyKind::Recovery).unwrap().is_empty());
     assert_eq!(dir.names().len(), 3);
 }
+
+/// A worker thread that catches a panic goes on with the session. What the edit
+/// had done was in memory without counting as unsaved, and nothing could be
+/// saved anymore.
+#[test]
+fn an_edit_that_panics_counts_and_can_be_saved() {
+    let (_dir, path, mut s) = setup("panics");
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        s.edit(|safe| {
+            add_to(safe, "half done");
+            panic!("on purpose");
+        })
+    }));
+    assert!(caught.is_err());
+    assert!(s.is_dirty());
+    save_ok(&mut s);
+    assert_eq!(titles(&on_disk(&path)), ["a", "half done"]);
+}
+
+/// A new entry that nothing was entered into is no change, and can be taken out
+/// for as long as a save takes.
+#[test]
+fn a_provisional_entry_can_be_put_back() {
+    let (_dir, path, mut s) = setup("provisional");
+    let (group, id) = s
+        .edit_quietly(|safe| {
+            let group = root(safe);
+            (group, safe.add_provisional_entry(group).unwrap())
+        })
+        .unwrap();
+    assert!(!s.is_dirty());
+    let element = s.safe().unwrap().entry(id).unwrap().element().clone();
+    s.edit_quietly(|safe| {
+        // Not twice.
+        assert!(safe
+            .restore_provisional_entry(group, element.clone())
+            .is_err());
+        safe.discard(id).unwrap();
+    });
+    add(&mut s, "b");
+    save_ok(&mut s);
+    assert_eq!(titles(&on_disk(&path)), ["a", "b"]);
+    s.edit_quietly(|safe| {
+        safe.restore_provisional_entry(group, element.clone())
+            .unwrap();
+        assert_eq!(safe.entry(id).unwrap().element(), &element);
+    });
+    assert!(!s.is_dirty());
+}

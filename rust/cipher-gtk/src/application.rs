@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! `gsecrets/application.py`.
 
+use std::cell::Cell;
 use std::ops::ControlFlow;
 use std::path::Path;
+use std::rc::Rc;
 
 use adw::prelude::*;
 use gettextrs::gettext;
@@ -78,8 +80,7 @@ fn startup(app: &adw::Application) {
         on_unix_signal(signum, || {
             if let Some(app) = gio::Application::default().and_downcast::<adw::Application>() {
                 log::info!("Asked to stop; saving first");
-                save_before_exit(&app);
-                app.quit();
+                save_then_quit(&app);
             }
         });
     }
@@ -214,7 +215,7 @@ pub fn is_safe_open(app: &impl IsA<gtk::Application>, path: &Path) -> bool {
     windows(app)
         .iter()
         .filter_map(Window::unlocked_safe)
-        .any(|safe| safe.path() == path)
+        .any(|safe| crate::safe::same_file(&safe.path(), path))
 }
 
 fn save_before_exit(app: &adw::Application) {
@@ -222,6 +223,31 @@ fn save_before_exit(app: &adw::Application) {
         if let Some(safe) = window.unlocked_safe() {
             safe.save_before_exit();
         }
+    }
+}
+
+/// Saves every safe without blocking the main loop, then quits.
+fn save_then_quit(app: &adw::Application) {
+    let safes: Vec<_> = windows(app)
+        .iter()
+        .filter_map(Window::unlocked_safe)
+        .collect();
+    if safes.is_empty() {
+        app.quit();
+        return;
+    }
+    let hold = app.hold();
+    let remaining = Rc::new(Cell::new(safes.len()));
+    let hold = Rc::new(Cell::new(Some(hold)));
+    for safe in safes {
+        let (app, remaining, hold) = (app.clone(), remaining.clone(), hold.clone());
+        safe.save_before_exit_then(Box::new(move || {
+            remaining.set(remaining.get() - 1);
+            if remaining.get() == 0 {
+                drop(hold.take());
+                app.quit();
+            }
+        }));
     }
 }
 

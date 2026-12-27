@@ -80,11 +80,16 @@ fn main() {
 
     // The Python application installs its icon into the hicolor theme. Here it
     // is bundled, under the ID that the window asks for.
-    let icon = data.join("icons/hicolor/scalable/apps/cipher.svg");
+    let icons = data.join("icons/hicolor");
+    let icon = icons.join("scalable/apps/cipher.svg");
+    let symbolic = icons.join("symbolic/apps/cipher-symbolic.svg");
     println!("cargo:rerun-if-changed={}", icon.display());
+    println!("cargo:rerun-if-changed={}", symbolic.display());
     let entry = format!(
-        "  <file alias=\"icons/scalable/apps/{app_id}.svg\">{}</file>\n  </gresource>",
-        icon.display()
+        "  <file alias=\"icons/scalable/apps/{app_id}.svg\">{}</file>\n    \
+         <file alias=\"icons/symbolic/apps/{app_id}-symbolic.svg\">{}</file>\n  </gresource>",
+        icon.display(),
+        symbolic.display()
     );
     let text = fs::read_to_string(&manifest).expect("cannot read the manifest back");
     fs::write(&manifest, text.replace("  </gresource>", &entry)).expect("cannot add the icon");

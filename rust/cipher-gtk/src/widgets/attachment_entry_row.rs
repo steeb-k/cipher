@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Skeleton of `gsecrets/widgets/attachment_entry_row.py`: template bindings only, no behavior.
+//! `gsecrets/widgets/attachment_entry_row.py`.
+use adw::prelude::*;
 use adw::subclass::prelude::*;
 use gtk::glib;
+
+use crate::entry_page::EntryPage;
 
 mod imp {
     use super::*;
@@ -36,12 +39,18 @@ mod imp {
     impl AttachmentEntryRow {
         #[template_callback]
         fn _on_download_button_clicked(_emitter: &gtk::Button, page: &super::AttachmentEntryRow) {
-            crate::handler_called(page, "_on_download_button_clicked");
+            crate::record_call(page, "_on_download_button_clicked");
+            if let Some(entry) = page.entry_page() {
+                entry.choose_download(page.index().max(0) as usize);
+            }
         }
 
         #[template_callback]
         fn _on_delete_button_clicked(_emitter: &gtk::Button, page: &super::AttachmentEntryRow) {
-            crate::handler_called(page, "_on_delete_button_clicked");
+            crate::record_call(page, "_on_delete_button_clicked");
+            if let Some(entry) = page.entry_page() {
+                entry.ask_to_delete(page.index().max(0) as usize);
+            }
         }
     }
 
@@ -56,4 +65,17 @@ glib::wrapper! {
     pub struct AttachmentEntryRow(ObjectSubclass<imp::AttachmentEntryRow>)
         @extends adw::ActionRow, adw::PreferencesRow, gtk::ListBoxRow, gtk::Widget,
         @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget, gtk::Actionable;
+}
+
+impl AttachmentEntryRow {
+    /// Which attachment a row stands for is told by its place in the list.
+    pub fn new(name: &str) -> Self {
+        let row: Self = glib::Object::new();
+        row.set_title(&glib::markup_escape_text(name));
+        row
+    }
+
+    fn entry_page(&self) -> Option<EntryPage> {
+        self.ancestor(EntryPage::static_type()).and_downcast()
+    }
 }

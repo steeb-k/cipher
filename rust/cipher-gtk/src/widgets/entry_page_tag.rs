@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Skeleton of `gsecrets/widgets/entry_page_tag.py`: template bindings only, no behavior.
+//! `gsecrets/widgets/entry_page_tag.py`.
 use adw::subclass::prelude::*;
 use gtk::glib;
 
@@ -43,4 +43,12 @@ glib::wrapper! {
     pub struct EntryPageTag(ObjectSubclass<imp::EntryPageTag>)
         @extends adw::Bin, gtk::Widget,
         @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
+}
+
+impl EntryPageTag {
+    pub fn new(name: &str) -> Self {
+        let tag: Self = glib::Object::new();
+        tag.imp()._label.set_label(name);
+        tag
+    }
 }

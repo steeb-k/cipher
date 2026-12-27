@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Skeleton of `gsecrets/widgets/entry_page_icon.py`: template bindings only, no behavior.
+//! `gsecrets/widgets/entry_page_icon.py`.
+use adw::prelude::*;
 use adw::subclass::prelude::*;
 use gtk::glib;
 
@@ -41,4 +42,14 @@ glib::wrapper! {
     pub struct EntryPageIcon(ObjectSubclass<imp::EntryPageIcon>)
         @extends gtk::FlowBoxChild, gtk::Widget,
         @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
+}
+
+impl EntryPageIcon {
+    pub fn new(icon_name: &str, number: u32) -> Self {
+        let child: Self = glib::Object::new();
+        child.imp().image.set_icon_name(Some(icon_name));
+        child.set_tooltip_text(Some(icon_name));
+        child.set_widget_name(&number.to_string());
+        child
+    }
 }

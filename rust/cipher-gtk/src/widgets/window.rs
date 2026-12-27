@@ -13,10 +13,11 @@ use crate::config;
 use crate::config_manager;
 use crate::create_database::CreateDatabase;
 use crate::recent_manager::RecentManager;
-use crate::safe::{self, UnlockedSafe};
+use crate::safe::UnlockedSafe;
 use crate::save_dialog::SaveDialog;
 use crate::settings_dialog::SettingsDialog;
 use crate::unlock_database::UnlockDatabase;
+use crate::unlocked_database::UnlockedDatabase;
 
 /// `Window.View`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -70,6 +71,7 @@ mod imp {
         pub safe: RefCell<Option<Rc<dyn UnlockedSafe>>>,
         /// Set while a deliberate quit is under way, so that closing is not
         /// taken as a request to hide.
+        pub notifications: std::cell::RefCell<Vec<String>>,
         pub quitting: Cell<bool>,
     }
 
@@ -288,10 +290,25 @@ impl Window {
         self.imp().safe.replace(safe);
     }
 
+    /// What was shown with `send_notification`, the latest last.
+    pub fn notifications(&self) -> Vec<String> {
+        self.imp().notifications.borrow().clone()
+    }
+
+    pub(crate) fn record_notification(&self, notification: &str) {
+        let mut sent = self.imp().notifications.borrow_mut();
+        if sent.len() >= 16 {
+            sent.remove(0);
+        }
+        sent.push(notification.to_owned());
+    }
+
     pub fn send_notification(&self, notification: &str) {
-        self.imp()
-            .toast_overlay
-            .add_toast(adw::Toast::new(notification));
+        self.record_notification(notification);
+        let toast = adw::Toast::new(notification);
+        // Paths and error messages are not markup.
+        toast.set_use_markup(false);
+        self.imp().toast_overlay.add_toast(toast);
     }
 
     pub fn unlock_page(&self) -> Option<UnlockDatabase> {
@@ -398,6 +415,12 @@ impl Window {
             self.start_database_opening_routine(path);
             return;
         };
+        if safe.is_locked() && safe.is_busy() {
+            // Whether locking could save everything is not known yet.
+            let (window, path) = (self.clone(), path.to_owned());
+            safe.when_idle(Box::new(move || window.open_database_in_window(&path)));
+            return;
+        }
         let is_current = safe.path() == path;
 
         if safe.is_locked() {
@@ -450,10 +473,6 @@ impl Window {
 
     /// The window choice of `_on_create_filechooser_response`.
     pub fn create_database_in_window(&self, path: &Path) {
-        let Some(safe) = self.unlocked_safe() else {
-            self.create_new_database(path);
-            return;
-        };
         let Some(app) = self.application() else {
             return;
         };
@@ -461,12 +480,19 @@ impl Window {
             self.send_notification(&gettext("Cannot create Safe: Safe is already open"));
             return;
         }
+        let Some(safe) = self.unlocked_safe() else {
+            self.create_new_database(path);
+            return;
+        };
+        if safe.is_locked() && safe.is_busy() {
+            let (window, path) = (self.clone(), path.to_owned());
+            safe.when_idle(Box::new(move || window.create_database_in_window(&path)));
+            return;
+        }
 
-        let auto_save = config_manager::get_save_automatically();
-        if safe.is_locked() && (!safe.is_dirty() || auto_save) {
-            if auto_save {
-                safe.auto_save();
-            }
+        // A locked safe that is dirty holds what could not be saved, and saving
+        // again takes unlocking it. Python drops it here.
+        if safe.is_locked() && !safe.is_dirty() {
             safe.dispose();
             self.set_unlocked_safe(None);
             self.create_new_database(path);
@@ -477,31 +503,25 @@ impl Window {
         }
     }
 
-    /// Copies the stock database to `path`.
+    /// Shows the page that makes a new safe at `path`. Python copies a stock
+    /// database with a publicly known password there first.
     pub fn create_new_database(&self, path: &Path) {
-        self.imp()._main_view.set_visible_child_name("spinner");
+        if !path.parent().is_some_and(Path::is_dir) {
+            log::error!("No directory for {}", path.display());
+            self.invoke_initial_screen();
+            self.send_notification(&gettext("Could not create new Safe"));
+            return;
+        }
+        let page = CreateDatabase::new(path);
+        self.set_create_page(&page);
+        self.set_view(View::CreateDatabase);
+        // Showing the page moves the focus to the second row.
+        page.imp().password_row.grab_focus();
+    }
 
-        let stock = gio::File::for_uri(&format!(
-            "resource://{}/database.kdbx",
-            config::RESOURCE_BASE_PATH
-        ));
-        let path = path.to_owned();
-        let window = self.clone();
-        glib::spawn_future_local(async move {
-            let (copy, _progress) = stock.copy_future(
-                &gio::File::for_path(&path),
-                gio::FileCopyFlags::OVERWRITE,
-                glib::Priority::DEFAULT,
-            );
-            match copy.await {
-                Ok(()) => safe::new_safe_copied(&window, &path),
-                Err(err) => {
-                    log::error!("Could not copy new database: {err}");
-                    window.invoke_initial_screen();
-                    window.send_notification(&gettext("Could not create new Safe"));
-                }
-            }
-        });
+    /// The view of the safe this window has unlocked.
+    pub fn unlocked_database(&self) -> Option<UnlockedDatabase> {
+        self.imp().unlocked_db_bin.child().and_downcast()
     }
 
     fn save_window_size(&self) {
@@ -540,8 +560,7 @@ impl Window {
         if let Some(safe) = self.unlocked_safe() {
             safe.mark_clean();
         }
-        self.imp().quitting.set(true);
-        self.close();
+        self.close_for_quit();
     }
 
     /// `do_close_request`; true keeps the window.
@@ -556,6 +575,20 @@ impl Window {
             return true;
         }
 
+        if let Some(safe) = self.unlocked_safe() {
+            if safe.is_locked() && safe.is_busy() {
+                // Still being saved by locking. What there is to say about it
+                // is known afterward.
+                self.imp().quitting.set(false);
+                let window = self.clone();
+                safe.when_idle(Box::new(move || {
+                    window.imp().quitting.set(quitting);
+                    window.close();
+                }));
+                return true;
+            }
+        }
+
         if !self.unlocked_safe().is_some_and(|safe| safe.is_dirty()) {
             self.save_window_size();
             return false;
@@ -565,9 +598,14 @@ impl Window {
         // the close button would quit an application meant to stay.
         self.imp().quitting.set(false);
 
-        if config_manager::get_save_automatically() {
+        let safe = self.unlocked_safe();
+        if let Some(safe) = safe.filter(|safe| safe.is_locked()) {
+            // Locked and holding what could not be saved: there is nothing to
+            // save with until it is unlocked.
+            safe.present_unsaved_dialog(true);
+        } else if config_manager::get_save_automatically() {
             self.save_and_close(quitting);
-        } else {
+        } else if self.visible_dialog().is_none() {
             SaveDialog::new(self, quitting).present(Some(self));
         }
         true
@@ -660,11 +698,12 @@ impl Window {
         );
 
         // `db.save_dirty` differs from `db.save` in starting out disabled: the
-        // main menu uses it to tell whether there is anything to save.
-        // TODO core: enable it while the safe is dirty.
+        // main menu uses it to tell whether there is anything to save. The
+        // unlocked safe enables it while it is dirty.
         for name in DATABASE_ACTIONS {
             let action = self.add_simple_action(name, None, Self::execute_database_action);
-            if *name == "db.save_dirty" {
+            // There is no HTTP client to download icons with yet.
+            if matches!(*name, "db.save_dirty" | "db.download_icons") {
                 action.set_enabled(false);
             }
         }

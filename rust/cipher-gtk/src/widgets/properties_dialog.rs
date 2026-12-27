@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Skeleton of `gsecrets/widgets/properties_dialog.py`: template bindings only, no behavior.
+//! `gsecrets/widgets/properties_dialog.py`. Of what is open, or else of the
+//! group being browsed.
+use adw::prelude::*;
 use adw::subclass::prelude::*;
+use cipher_core::Uuid;
 use gtk::glib;
+
+use crate::unlocked_database::UnlockedDatabase;
 
 mod imp {
     use super::*;
@@ -47,4 +52,38 @@ glib::wrapper! {
     pub struct PropertiesDialog(ObjectSubclass<imp::PropertiesDialog>)
         @extends adw::Dialog, gtk::Widget,
         @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget, gtk::ShortcutManager;
+}
+
+impl PropertiesDialog {
+    pub fn new(database: &UnlockedDatabase, id: Uuid) -> Self {
+        let dialog: Self = glib::Object::new();
+        dialog
+            .imp()
+            ._uuid_row
+            .set_subtitle(&id.hex().to_uppercase());
+        let times = database.session().read(move |safe| {
+            let entry = safe
+                .entry(id)
+                .map(|entry| [entry.accessed(), entry.modified(), entry.created()]);
+            entry.or_else(|| {
+                safe.group(id)
+                    .map(|group| [group.accessed(), group.modified(), group.created()])
+            })
+        });
+        let weak = dialog.downgrade();
+        glib::spawn_future_local(async move {
+            let (Some(Some(times)), Some(dialog)) = (times.await, weak.upgrade()) else {
+                return;
+            };
+            let imp = dialog.imp();
+            let rows = [&imp._accessed_row, &imp._modified_row, &imp._created_row];
+            for (row, time) in rows.into_iter().zip(times) {
+                let text = time
+                    .and_then(|time| glib::DateTime::from_unix_local(time.unix()).ok())
+                    .and_then(|time| time.format("%e %b %Y\u{2002}%R").ok());
+                row.set_subtitle(text.as_deref().unwrap_or_default().trim_start());
+            }
+        });
+        dialog
+    }
 }

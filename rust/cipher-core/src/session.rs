@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::mem::discriminant;
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::time::{Duration, Instant};
 
 use crate::kdbx::{Kdf, OuterCipher};
@@ -446,6 +447,15 @@ fn open_checked(bytes: &[u8], credentials: &Credentials) -> Result<Safe, OpenErr
         ));
     }
     Ok(safe)
+}
+
+/// Run `change` with the credentials out of its reach. A panic is handed back,
+/// so that the safe is as usable afterward as it was.
+fn while_sealed<T>(safe: &mut Safe, change: impl FnOnce(&mut Safe) -> T) -> std::thread::Result<T> {
+    safe.sealed = true;
+    let result = catch_unwind(AssertUnwindSafe(|| change(safe)));
+    safe.sealed = false;
+    result
 }
 
 impl Open {
@@ -1218,15 +1228,24 @@ impl<S: Storage> Session<S> {
         // when they changed counts seconds.
         let state = |safe: &Safe| (safe.version(), Settings::of(safe));
         let before = (open.safe.document().clone(), state(&open.safe));
-        open.safe.sealed = true;
-        let result = change(&mut open.safe);
-        open.safe.sealed = false;
+        let result = while_sealed(&mut open.safe, change);
         if *open.safe.document() != before.0 || state(&open.safe) != before.1 {
             open.dirty = true;
             open.rejected = None;
             open.memory_changed();
         }
-        Some(result)
+        // What was changed before a panic counts as changed.
+        Some(result.unwrap_or_else(|panic| resume_unwind(panic)))
+    }
+
+    /// Change the safe without that being a reason to write it: an entry opened
+    /// for the user to fill in, taking it out again, or the time something was
+    /// looked at. The next save writes it along with everything else. `None`
+    /// if locked.
+    pub fn edit_quietly<T>(&mut self, change: impl FnOnce(&mut Safe) -> T) -> Option<T> {
+        let open = self.unlocked()?;
+        let result = while_sealed(&mut open.safe, change);
+        Some(result.unwrap_or_else(|panic| resume_unwind(panic)))
     }
 
     /// Change the safe and write it, or leave no trace of the change, for

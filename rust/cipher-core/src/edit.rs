@@ -802,6 +802,17 @@ impl Safe {
         self.new_entry(group, "", "", "")
     }
 
+    /// Put back a provisional entry that was [discarded](Self::discard) for as
+    /// long as the safe was saved or merged, so that it is in neither.
+    pub fn restore_provisional_entry(&mut self, group: Uuid, entry: Element) -> Result<(), Error> {
+        let id = Uuid::decode(&entry.text_of("UUID")).ok_or(Error::NotFound)?;
+        if entry.name != "Entry" || !refs_in(&entry).is_empty() || self.path(id).is_ok() {
+            return Err(Error::NotAllowed("not a provisional entry"));
+        }
+        self.group_mut(group)?.push(entry);
+        Ok(())
+    }
+
     /// Take an entry or group out again without recording a deletion: only
     /// for what has never been saved.
     pub fn discard(&mut self, id: Uuid) -> Result<(), Error> {

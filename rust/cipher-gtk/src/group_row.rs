@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Skeleton of `gsecrets/group_row.py`: template bindings only, no behavior.
+//! `gsecrets/group_row.py`.
 use adw::prelude::*;
 use adw::subclass::prelude::*;
+use gettextrs::gettext;
 use gtk::glib;
+
+use crate::element::Element;
+use crate::safe::Snapshot;
+use crate::unlocked_database::UnlockedDatabase;
 
 mod imp {
     use super::*;
@@ -19,6 +24,9 @@ mod imp {
         pub _selection_checkbox: TemplateChild<gtk::CheckButton>,
         #[template_child]
         pub _group_icon: TemplateChild<gtk::Image>,
+
+        pub shown: std::cell::RefCell<Option<(Element, Vec<glib::SignalHandlerId>)>>,
+        pub check_handler: std::cell::RefCell<Option<glib::SignalHandlerId>>,
     }
 
     #[glib::object_subclass]
@@ -42,28 +50,39 @@ mod imp {
     impl GroupRow {
         #[template_callback]
         fn _on_group_row_button_pressed(
-            _emitter: &gtk::GestureClick,
+            gesture: &gtk::GestureClick,
             _n_press: i32,
             _x: f64,
             _y: f64,
             page: &super::GroupRow,
         ) {
-            crate::handler_called(page, "_on_group_row_button_pressed");
+            crate::record_call(page, "_on_group_row_button_pressed");
+            if let Some((database, element)) = page.context() {
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+                database.secondary_press(&element);
+            }
         }
 
         #[template_callback]
         fn _on_long_press_gesture_pressed(
-            _emitter: &gtk::GestureLongPress,
+            gesture: &gtk::GestureLongPress,
             _x: f64,
             _y: f64,
             page: &super::GroupRow,
         ) {
-            crate::handler_called(page, "_on_long_press_gesture_pressed");
+            crate::record_call(page, "_on_long_press_gesture_pressed");
+            if let Some((database, element)) = page.context() {
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+                database.long_press(&element);
+            }
         }
 
         #[template_callback]
         fn on_edit_button_clicked(_emitter: &gtk::Button, page: &super::GroupRow) {
-            crate::handler_called(page, "on_edit_button_clicked");
+            crate::record_call(page, "on_edit_button_clicked");
+            if let Some((database, element)) = page.context() {
+                database.open_element(element.id());
+            }
         }
     }
 
@@ -77,4 +96,87 @@ glib::wrapper! {
     pub struct GroupRow(ObjectSubclass<imp::GroupRow>)
         @extends adw::Bin, gtk::Widget,
         @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
+}
+
+impl GroupRow {
+    pub fn new() -> Self {
+        glib::Object::new()
+    }
+
+    fn context(&self) -> Option<(UnlockedDatabase, Element)> {
+        let database = self
+            .ancestor(UnlockedDatabase::static_type())
+            .and_downcast::<UnlockedDatabase>()?;
+        let element = self.imp().shown.borrow().as_ref()?.0.clone();
+        Some((database, element))
+    }
+
+    /// Shows `element` until [`unbind`](Self::unbind).
+    pub fn bind(&self, element: &Element, snapshot: std::rc::Rc<Snapshot>) {
+        self.unbind();
+        self.refresh(element, &snapshot);
+        let weak = self.downgrade();
+        let handlers = vec![element.connect_notify_local(None, move |element, _| {
+            if let Some(row) = weak.upgrade() {
+                row.refresh_state(element);
+            }
+        })];
+        let toggled = element.clone();
+        let check = self
+            .imp()
+            ._selection_checkbox
+            .connect_toggled(move |button| {
+                toggled.set_selected(button.is_active());
+            });
+        self.imp().check_handler.replace(Some(check));
+        self.imp().shown.replace(Some((element.clone(), handlers)));
+        self.refresh_state(element);
+    }
+
+    pub fn unbind(&self) {
+        if let Some(handler) = self.imp().check_handler.take() {
+            self.imp()._selection_checkbox.disconnect(handler);
+        }
+        if let Some((element, handlers)) = self.imp().shown.take() {
+            for handler in handlers {
+                element.disconnect(handler);
+            }
+        }
+    }
+
+    fn refresh_state(&self, element: &Element) {
+        let imp = self.imp();
+        if element.selection_mode() {
+            imp._prefix_stack
+                .set_visible_child(&*imp._selection_checkbox);
+        } else {
+            imp._prefix_stack.set_visible_child(&*imp._group_icon);
+        }
+        imp._selection_checkbox.set_active(element.selected());
+        self.set_sensitive(!element.cut());
+    }
+
+    pub fn refresh(&self, element: &Element, snapshot: &Snapshot) {
+        let item = element.item();
+        self.imp()
+            ._group_icon
+            .set_icon_name(Some(if Some(item.id) == snapshot.recycle_bin {
+                "user-trash-symbolic"
+            } else {
+                "folder-symbolic"
+            }));
+        if item.title.is_empty() {
+            self.add_css_class("italic-title");
+            self.set_title(gettext("Title not Specified"));
+        } else {
+            self.remove_css_class("italic-title");
+            self.set_title(glib::markup_escape_text(&item.title).as_str());
+        }
+    }
+}
+
+impl Default for GroupRow {
+    fn default() -> Self {
+        Self::new()
+    }
 }

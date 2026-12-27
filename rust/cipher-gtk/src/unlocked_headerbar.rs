@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Skeleton of `gsecrets/unlocked_headerbar.py`: template bindings only, no behavior.
+//! `gsecrets/unlocked_headerbar.py`. The back button is `UnlockedDatabase`'s.
+use adw::prelude::*;
 use adw::subclass::prelude::*;
 use gtk::glib;
+
+use crate::unlocked_database::UnlockedDatabase;
 
 mod imp {
     use super::*;
@@ -36,7 +39,13 @@ mod imp {
     impl UnlockedHeaderBar {
         #[template_callback]
         fn _on_selection_button_clicked(_emitter: &gtk::Button, page: &super::UnlockedHeaderBar) {
-            crate::handler_called(page, "_on_selection_button_clicked");
+            crate::record_call(page, "_on_selection_button_clicked");
+            if let Some(database) = page
+                .ancestor(UnlockedDatabase::static_type())
+                .and_downcast::<UnlockedDatabase>()
+            {
+                database.set_selection_mode(true);
+            }
         }
     }
 

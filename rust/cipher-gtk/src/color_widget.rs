@@ -21,6 +21,21 @@ const ENTRY_COLORS: [(&str, &str); 8] = [
     ("brown", "Brown"),
 ];
 
+/// The style class of an entry's color.
+pub fn css_class(color: cipher_core::Color) -> &'static str {
+    use cipher_core::Color;
+    match color {
+        Color::None => "white",
+        Color::Blue => "blue",
+        Color::Green => "green",
+        Color::Yellow => "yellow",
+        Color::Orange => "orange",
+        Color::Red => "red",
+        Color::Purple => "purple",
+        Color::Brown => "brown",
+    }
+}
+
 const ICON_COLORS: [(&str, &str); 9] = [
     ("pink", "Pink"),
     ("blue", "Blue"),
@@ -112,11 +127,14 @@ mod imp {
             self.parent_constructed();
             // The first one stands in for the color of an entry without one.
             for (i, (css_class, tooltip)) in ENTRY_COLORS.iter().enumerate() {
-                self._flowbox.append(&super::ColorButton::new(
-                    css_class,
-                    &gettext(*tooltip),
-                    i == 0,
-                ));
+                let button = super::ColorButton::new(css_class, &gettext(*tooltip), i == 0);
+                self._flowbox.append(&button);
+                let row = self.obj().downgrade();
+                button.imp()._button.connect_clicked(move |_| {
+                    if let Some(row) = row.upgrade() {
+                        row.on_color_clicked(cipher_core::Color::ALL[i]);
+                    }
+                });
             }
         }
     }
@@ -224,5 +242,31 @@ impl IconColorRow {
     fn on_color_clicked(&self, color: &str) {
         self.select(color);
         config_manager::set_icon_color(color);
+    }
+}
+
+impl ColorEntryRow {
+    /// Marks `color` as the one in use.
+    pub fn select(&self, color: cipher_core::Color) {
+        for (i, other) in cipher_core::Color::ALL.iter().enumerate() {
+            if let Some(button) = self
+                .imp()
+                ._flowbox
+                .child_at_index(i as i32)
+                .and_downcast::<ColorButton>()
+            {
+                button.set_is_selected(*other == color);
+            }
+        }
+    }
+
+    fn on_color_clicked(&self, color: cipher_core::Color) {
+        let page = self
+            .ancestor(crate::entry_page::EntryPage::static_type())
+            .and_downcast::<crate::entry_page::EntryPage>();
+        if let Some((database, id)) = page.and_then(|page| page.context()) {
+            self.select(color);
+            database.apply(move |safe| safe.set_color(id, color));
+        }
     }
 }

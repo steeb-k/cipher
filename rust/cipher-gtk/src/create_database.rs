@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! `gsecrets/create_database.py`, without setting the credentials.
+//! `gsecrets/create_database.py`. Nothing is written until a password is
+//! chosen.
 
 use std::path::{Path, PathBuf};
 
@@ -9,6 +10,8 @@ use gettextrs::gettext;
 use gtk::glib;
 
 use crate::password_generator_popover::PasswordGeneratorPopover;
+use crate::provider::file_provider::KeyfileRow;
+use crate::safe::{Key, SafeSession};
 use crate::widgets::window::Window;
 
 mod imp {
@@ -40,6 +43,7 @@ mod imp {
 
         /// The new safe's file.
         pub path: RefCell<PathBuf>,
+        pub keyfile: std::cell::OnceCell<KeyfileRow>,
         pub generator: PasswordGeneratorPopover,
     }
 
@@ -65,7 +69,7 @@ mod imp {
         #[template_callback]
         fn _on_create_button_clicked(_emitter: &gtk::Button, page: &super::CreateDatabase) {
             crate::record_call(page, "_on_create_button_clicked");
-            crate::safe::set_credentials(&page.path());
+            page.create();
         }
 
         #[template_callback]
@@ -112,10 +116,12 @@ mod imp {
                     page.go_back();
                 }
             });
-            // TODO core: the available key providers add these rows.
-            for row in crate::provider::create_rows() {
-                self.provider_group.add(&row);
-            }
+            // TODO smart card and YubiKey rows.
+            let keyfile = KeyfileRow::for_creating();
+            self.provider_group.add(keyfile.widget());
+            self.keyfile
+                .set(keyfile)
+                .unwrap_or_else(|_| unreachable!("constructed once"));
         }
     }
 
@@ -178,5 +184,69 @@ impl CreateDatabase {
 
     pub fn close_banner(&self) {
         self.imp().banner.set_revealed(false);
+    }
+}
+
+impl CreateDatabase {
+    pub fn keyfile(&self) -> Option<KeyfileRow> {
+        self.imp().keyfile.get().cloned()
+    }
+
+    /// Writes the new safe with what was entered.
+    fn create(&self) {
+        let imp = self.imp();
+        let password = imp.password_row.text();
+        // The button is insensitive otherwise; this is for Enter.
+        if password.is_empty() || password != imp.password_confirm_row.text() {
+            return;
+        }
+        let password = zeroize::Zeroizing::new(password.to_string());
+        self.close_banner();
+        imp.stack.set_sensitive(false);
+        let keyfile = self.keyfile();
+        let session = SafeSession::new(&self.path());
+        let weak = self.downgrade();
+        glib::spawn_future_local(async move {
+            // A key file that is still being read must not be left out.
+            if let Some(keyfile) = &keyfile {
+                if !keyfile.settled().await {
+                    if let Some(page) = weak.upgrade() {
+                        page.imp().stack.set_sensitive(true);
+                        page.show_banner(&gettext("Could not load keyfile"));
+                    }
+                    return;
+                }
+            }
+            let result = session
+                .create(Key {
+                    password: Some(password),
+                    composition: keyfile.and_then(|keyfile| keyfile.key()),
+                })
+                .await;
+            // The unlock page asks for the password again, as in Python.
+            session.lock().await;
+            let Some(page) = weak.upgrade() else {
+                return;
+            };
+            let imp = page.imp();
+            imp.stack.set_sensitive(true);
+            match result {
+                Some(Ok(())) => {
+                    imp.password_row.set_text("");
+                    imp.password_confirm_row.set_text("");
+                    if let Some(keyfile) = page.keyfile() {
+                        keyfile.clear();
+                    }
+                    imp.stack.set_visible_child_name("safe-successfully-create");
+                    imp.open_safe_button.grab_focus();
+                }
+                other => {
+                    if let Some(Err(err)) = other {
+                        log::error!("Could not create the safe: {err}");
+                    }
+                    page.show_banner(&gettext("Unable to create database"));
+                }
+            }
+        });
     }
 }

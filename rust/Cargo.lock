@@ -354,6 +354,9 @@ dependencies = [
 name = "cipher-gtk"
 version = "0.0.0"
 dependencies = [
+ "cipher-core",
+ "futures-channel",
+ "futures-util",
  "getrandom 0.3.4",
  "gettext-rs",
  "glib-build-tools",
@@ -364,6 +367,7 @@ dependencies = [
  "roxmltree 0.21.3",
  "serde_json",
  "sourceview5",
+ "zeroize",
  "zxcvbn",
 ]
 

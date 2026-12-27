@@ -7,7 +7,7 @@ set -u
 
 T=$(mktemp -d "${TMPDIR:-/tmp}/cipher-headless.XXXXXX") || exit 90
 mkdir -m 700 "$T/run"
-mkdir "$T/home" "$T/config" "$T/data" "$T/cache"
+mkdir "$T/home" "$T/config" "$T/data" "$T/cache" "$T/state"
 echo 'xwayland disable' > "$T/sway.conf"
 # A bus with no service directories, so that nothing installed on the system is
 # started by D-Bus activation.
@@ -23,7 +23,13 @@ cat > "$T/bus.conf" <<BUS
 </busconfig>
 BUS
 
+# The desktop's own value usually names the user's Flatpak exports, which GTK's
+# file chooser and icon theme read.
+XDG_DATA_DIRS=/usr/local/share:/usr/share
+export XDG_DATA_DIRS
+
 env -u DISPLAY -u WAYLAND_DISPLAY -u SWAYSOCK XDG_RUNTIME_DIR="$T/run" \
+    HOME="$T/home" \
     WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman \
     sway -c "$T/sway.conf" >"$T/sway.log" 2>&1 &
 SWAY=$!
@@ -46,7 +52,7 @@ else
     env -u DISPLAY -u LANGUAGE -u LC_ALL -u LC_MESSAGES \
         CIPHER_HEADLESS="$T" LANG=en_US.UTF-8 HOME="$T/home" \
         XDG_RUNTIME_DIR="$T/run" XDG_CONFIG_HOME="$T/config" \
-        XDG_DATA_HOME="$T/data" XDG_CACHE_HOME="$T/cache" \
+        XDG_DATA_HOME="$T/data" XDG_CACHE_HOME="$T/cache" XDG_STATE_HOME="$T/state" \
         WAYLAND_DISPLAY="$SOCKET" GDK_BACKEND=wayland GDK_DEBUG=no-portals \
         ADW_DISABLE_PORTAL=1 GTK_A11Y=none GSK_RENDERER=cairo \
         GSETTINGS_BACKEND=memory GIO_USE_VFS=local \

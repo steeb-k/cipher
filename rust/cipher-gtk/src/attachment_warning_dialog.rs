@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Skeleton of `gsecrets/attachment_warning_dialog.py`: template bindings only, no behavior.
+//! `gsecrets/attachment_warning_dialog.py`.
 use adw::subclass::prelude::*;
 use gtk::glib;
 
@@ -8,7 +8,9 @@ mod imp {
 
     #[derive(Default, gtk::CompositeTemplate)]
     #[template(resource = "/org/gnome/World/Secrets/gtk/attachment_warning_dialog.ui")]
-    pub struct AttachmentWarningDialog {}
+    pub struct AttachmentWarningDialog {
+        pub on_proceed: std::cell::RefCell<Option<Box<dyn Fn()>>>,
+    }
 
     #[glib::object_subclass]
     impl ObjectSubclass for AttachmentWarningDialog {
@@ -35,7 +37,10 @@ mod imp {
             _response: &str,
             page: &super::AttachmentWarningDialog,
         ) {
-            crate::handler_called(page, "_on_proceed");
+            crate::record_call(page, "_on_proceed");
+            if let Some(proceed) = page.imp().on_proceed.take() {
+                proceed();
+            }
         }
     }
 
@@ -49,4 +54,12 @@ glib::wrapper! {
     pub struct AttachmentWarningDialog(ObjectSubclass<imp::AttachmentWarningDialog>)
         @extends adw::AlertDialog, adw::Dialog, gtk::Widget,
         @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget, gtk::ShortcutManager;
+}
+
+impl AttachmentWarningDialog {
+    pub fn new(on_proceed: impl Fn() + 'static) -> Self {
+        let dialog: Self = glib::Object::new();
+        dialog.imp().on_proceed.replace(Some(Box::new(on_proceed)));
+        dialog
+    }
 }
