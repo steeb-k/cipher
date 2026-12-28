@@ -313,16 +313,15 @@ impl DatabaseSettingsDialog {
 
     /// The backups taken before saves, and a way to get a copy of each.
     fn fill_backup(&self, database: &UnlockedDatabase) {
-        let imp = self.imp();
-        let Some(page) = imp
-            .path_row
-            .ancestor(adw::PreferencesPage::static_type())
-            .and_downcast::<adw::PreferencesPage>()
-        else {
-            return;
-        };
+        // A page of their own: below the statistics nobody found them.
+        let page = adw::PreferencesPage::new();
+        page.set_name(Some("backup_page"));
+        page.set_title(&gettext("Backups"));
+        page.set_icon_name(Some("document-open-recent-symbolic"));
         let group = adw::PreferencesGroup::new();
-        group.set_title(&gettext("Backups"));
+        group.set_description(Some(&gettext(
+            "Copies of the safe as it was before Cipher saved changes to it",
+        )));
         let session = database.session();
         let rows: Vec<BackupRow> = [
             (BackupKind::Recent, BACKUP_ROW),
@@ -352,6 +351,7 @@ impl DatabaseSettingsDialog {
         })
         .collect();
         page.add(&group);
+        self.add(&page);
 
         show_backups(&session, &rows);
         // The first save may come while the dialog is open.

@@ -975,6 +975,14 @@ fn backup_of_an_earlier_day(app: &adw::Application) {
         recent.title().starts_with("Backup from ") && daily.is_visible()
     });
     assert!(daily.title().starts_with("Daily Backup from "));
+    // On a page of their own, where they are found.
+    shown.set_visible_page_name("backup_page");
+    assert_eq!(
+        shown.visible_page_name().as_deref(),
+        Some("backup_page"),
+        "the backups have their page"
+    );
+    shoot("backups");
     for row in [&recent, &daily] {
         assert!(row
             .subtitle()

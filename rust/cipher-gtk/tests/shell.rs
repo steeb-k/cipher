@@ -447,6 +447,7 @@ const NEW_STRINGS: &[&str] = &[
     "Save a Copy of the Backup?",
     "_Open Another",
     "Backups",
+    "Copies of the safe as it was before Cipher saved changes to it",
     "No Backup Yet",
     "One is made before the first save after unlocking, and of each day",
     "Backup from {date}",
