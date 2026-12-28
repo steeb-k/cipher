@@ -255,6 +255,11 @@ impl SmartCardRow {
                         Some(&gettext("Please insert smartcard and retry.")),
                     );
                     dialog.add_response("ok", &gettext("_OK"));
+                    dialog.add_response("retry", &gettext("_Retry"));
+                    dialog.set_response_appearance("retry", adw::ResponseAppearance::Suggested);
+                    dialog.set_default_response(Some("retry"));
+                    let again = this.clone();
+                    dialog.connect_response(Some("retry"), move |_, _| again.refresh());
                     dialog.present(Some(&this.0.row));
                 }
             }

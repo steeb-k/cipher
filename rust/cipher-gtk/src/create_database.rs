@@ -6,13 +6,14 @@ use std::path::{Path, PathBuf};
 
 use adw::prelude::*;
 use adw::subclass::prelude::*;
+use cipher_core::CreateError;
 use gettextrs::gettext;
-use gtk::glib;
+use gtk::{gio, glib};
 
 use crate::password_generator_popover::PasswordGeneratorPopover;
 use crate::provider::file_provider::KeyfileRow;
 use crate::provider::rows::ProviderRows;
-use crate::safe::SafeSession;
+use crate::safe::{NewSafeError, SafeSession};
 use crate::widgets::window::Window;
 
 mod imp {
@@ -112,6 +113,12 @@ mod imp {
 
             self.back_button.set_sensitive(true);
             let weak = obj.downgrade();
+            self.banner.connect_button_clicked(move |_| {
+                if let Some(page) = weak.upgrade() {
+                    page.choose_folder();
+                }
+            });
+            let weak = obj.downgrade();
             self.back_button.connect_clicked(move |_| {
                 if let Some(page) = weak.upgrade() {
                     page.go_back();
@@ -177,7 +184,45 @@ impl CreateDatabase {
             .set_sensitive(is_match && !password.is_empty());
     }
 
+    /// Another place for the safe, with what was entered left as it is.
+    fn choose_folder(&self) {
+        let Some(window) = self.window() else {
+            return;
+        };
+        let name = self
+            .path()
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let chooser = gtk::FileDialog::builder()
+            .title(gettext("Create Safe"))
+            .initial_name(name)
+            .build();
+        let weak = self.downgrade();
+        chooser.save(Some(&window), gio::Cancellable::NONE, move |result| {
+            let Some(page) = weak.upgrade() else {
+                return;
+            };
+            match result.map(|file| file.path()) {
+                Ok(Some(path)) => page.create_at(&path),
+                Ok(None) => page.show_banner(&gettext("File does not have a valid path")),
+                Err(err) => {
+                    if !err.matches(gtk::DialogError::Dismissed) {
+                        log::error!("Could not choose a file: {err}");
+                    }
+                }
+            }
+        });
+    }
+
+    /// Makes the safe there instead.
+    pub fn create_at(&self, path: &Path) {
+        self.imp().path.replace(path.to_owned());
+        self.create();
+    }
+
     pub fn show_banner(&self, label: &str) {
+        self.imp().banner.set_button_label(None);
         self.imp().banner.set_title(label);
         self.imp().banner.set_revealed(true);
     }
@@ -255,14 +300,30 @@ impl CreateDatabase {
                     imp.open_safe_button.grab_focus();
                 }
                 other => {
-                    let mut message = gettext("Unable to create database");
-                    if let Some(Err(err)) = other {
-                        log::error!("Could not create the safe: {err}");
-                        if matches!(err, crate::safe::NewSafeError::Token(_)) {
-                            message = gettext("Failed to generate composite key");
+                    let Some(Err(err)) = other else {
+                        page.show_banner(&gettext("Unable to create database"));
+                        return;
+                    };
+                    log::error!("Could not create the safe: {err}");
+                    match err {
+                        NewSafeError::Token(err) => {
+                            page.show_banner(&crate::causes::token(&err));
+                        }
+                        NewSafeError::Create(err) => {
+                            let cause = match err {
+                                CreateError::Failed(kind) => crate::causes::problem(&kind),
+                                CreateError::Exists => {
+                                    gettext("there is already a file of that name")
+                                }
+                            };
+                            page.show_banner(
+                                &gettext("Unable to create database: {cause}")
+                                    .replace("{cause}", &cause),
+                            );
+                            imp.banner
+                                .set_button_label(Some(&gettext("Choose Another _Folder…")));
                         }
                     }
-                    page.show_banner(&message);
                 }
             }
         });

@@ -16,8 +16,8 @@ use gtk::glib;
 pub use crate::provider::key::Key;
 pub use session::{
     backup_dir, cache_dir, data_dir, legacy_recovery_path, BoxedProblem, CopyInfo,
-    CredentialsError, KeyChange, KeyChanges, NewSafeError, SafeDetails, SafeHandle, SafeSession,
-    SyncOutcome, UnlockError, UnlockInfo, FINGERPRINT_TRIES,
+    CredentialsError, KeyChange, KeyChanges, Merged, NewSafeError, SafeDetails, SafeHandle,
+    SafeSession, SyncOutcome, UnlockError, UnlockInfo, FINGERPRINT_TRIES,
 };
 pub use snapshot::{Attribute, Changes, EntryDetail, Item, Snapshot, Version};
 pub(crate) use worker::Worker;

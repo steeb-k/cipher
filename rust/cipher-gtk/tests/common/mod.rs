@@ -232,6 +232,19 @@ pub fn button(widget: &impl IsA<gtk::Widget>, label: &str) -> gtk::Button {
         .unwrap_or_else(|| panic!("no button {label}"))
 }
 
+/// Waits for a button, as one of a toast that is coming up.
+#[track_caller]
+pub fn wait_button(widget: &impl IsA<gtk::Widget>, label: &str) -> gtk::Button {
+    let mut found = None;
+    wait_until(label, || {
+        found = all::<gtk::Button>(widget)
+            .into_iter()
+            .find(|button| button.label().as_deref() == Some(label));
+        found.is_some()
+    });
+    found.unwrap()
+}
+
 #[track_caller]
 pub fn button_tip(widget: &impl IsA<gtk::Widget>, tooltip: &str) -> gtk::Button {
     all::<gtk::Button>(widget)

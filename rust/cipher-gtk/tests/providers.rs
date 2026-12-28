@@ -21,7 +21,7 @@ use cipher_gtk::provider::sim::{Fault, SimKey, SimKeys};
 use cipher_gtk::provider::{card, pkcs11_provider, set_yubikeys, yubikeys};
 use cipher_gtk::safe::{legacy_recovery_path, Key, KeyChange, KeyChanges, SafeSession};
 use cipher_gtk::unlock_database::{RECOVERY_DIALOG, SAVE_BACK_DIALOG, UNMERGED_DIALOG};
-use cipher_gtk::unlocked_database::UnlockedDatabase;
+use cipher_gtk::unlocked_database::{UnlockedDatabase, KEY_DIALOG};
 use cipher_gtk::widgets::database_settings_dialog::DatabaseSettingsDialog;
 use cipher_gtk::widgets::window::{View, Window};
 use common::*;
@@ -38,6 +38,7 @@ const TESTS: &[Test] = &[
     ("yubikey_create_unlock_and_change", yubikey),
     ("yubikey_faults_write_nothing", yubikey_faults),
     ("smart_card", smart_card),
+    ("smart_card_for_a_changed_file", card_for_a_changed_file),
     ("copy_saved_back_spares_a_good_file", save_back_spares),
     ("copy_not_saved_back_stays_a_copy", not_saved_back),
     ("quitting_in_front_of_a_question", quit_at_questions),
@@ -370,12 +371,14 @@ fn yubikey(app: &adw::Application) {
     try_password(&other, PASSWORD);
     wait_until("the refusal", || toasted(&other, MISSING_KEY));
     assert!(!toasted(&other, "Failed to unlock Safe"));
-    // Plugged in afterward, it is found without pressing refresh.
+    // Plugged in afterward, Retry unlocks with what was typed.
     key.set_connected(true);
-    unlock(&other, PASSWORD);
+    wait_button(&other, "_Retry").emit_clicked();
+    wait_until("the safe", || other.view() == View::UnlockedDatabase);
 }
 
-const MISSING_KEY: &str = "The YubiKey used for this safe is not connected";
+const MISSING_KEY: &str =
+    "The YubiKey used for this safe is not connected. Connect it, then unlock again.";
 
 fn yubikey_faults(app: &adw::Application) {
     settings::set_save_automatically(true);
@@ -393,7 +396,10 @@ fn yubikey_faults(app: &adw::Application) {
         let page = window.create_page().unwrap();
         wait_until("the refusal", || {
             all::<adw::Banner>(&page).iter().any(|banner| {
-                banner.is_revealed() && banner.title() == "Failed to generate composite key"
+                banner.is_revealed()
+                    && banner
+                        .title()
+                        .starts_with("The YubiKey could not make the key: ")
             })
         });
         assert!(!path.exists(), "{fault:?}");
@@ -583,7 +589,61 @@ fn smart_card(app: &adw::Application) {
     button_tip(&row, "Refresh Certificate List").emit_clicked();
     let message: adw::AlertDialog = dialog(&window);
     assert_eq!(message.heading().as_deref(), Some("No smartcard present"));
+    // Retry looks again, and says so again while it is still out.
+    respond(&window, "retry");
+    let again: adw::AlertDialog = dialog(&window);
+    assert_eq!(again.heading().as_deref(), Some("No smartcard present"));
     respond(&window, "ok");
+    card::close();
+}
+
+/// Another device locked the open safe to a card: its passphrase is asked on top
+/// of the question for the password, which stays.
+fn card_for_a_changed_file(app: &adw::Application) {
+    settings::set_save_automatically(true);
+    let token = Token::new(&["Alpha"]);
+    card::close();
+    let path = safe_in("card-changed", one_entry);
+    let (window, database) = open(app, &path);
+    let theirs = || card_credentials(token.signature("Alpha"));
+    let old = Credentials::password(PASSWORD);
+    let mut safe = Safe::open(&std::fs::read(&path).unwrap(), old).unwrap();
+    let root = safe.root_uuid().unwrap();
+    safe.add_entry(root, "Theirs", "", "").unwrap();
+    safe.set_credentials(theirs()).unwrap();
+    std::fs::write(&path, safe.serialize(KdfSeed::Keep).unwrap()).unwrap();
+    run(database.session().edit(|safe| {
+        let root = safe.root_uuid().unwrap();
+        safe.add_entry(root, "Mine", "", "").unwrap();
+    }));
+    wait_until("the banner", || banner_shown(&database).is_some());
+    save(&window, &database);
+    respond(&window, "password");
+    let question = alert(&window, KEY_DIALOG);
+    all::<adw::PasswordEntryRow>(&question)[0].set_text(PASSWORD);
+    let row = combo(&question, "Smartcard");
+    let refresh = button_tip(&row, "Refresh Certificate List");
+    spin(500);
+    wait_until("the button", || refresh.is_child_visible());
+    refresh.emit_clicked();
+    wait_until("the question for the PIN", || {
+        window
+            .visible_dialog()
+            .is_some_and(|dialog| dialog.widget_name() != KEY_DIALOG)
+    });
+    let asked = window.visible_dialog().unwrap();
+    all::<adw::PasswordEntryRow>(&asked)[0].set_text(PIN);
+    respond(&window, "unlock");
+    wait_until("the certificate", || choices(&row) == 2);
+    row.set_selected(1);
+    let question = alert(&window, KEY_DIALOG);
+    let typed = all::<adw::PasswordEntryRow>(&question)[0].text();
+    assert_eq!(typed, PASSWORD, "the password is still there");
+    respond(&window, "merge");
+    wait_until("the save", || !database.session().is_dirty());
+    let titles = |session: Session<_>| session.safe().unwrap().entries().count();
+    assert_eq!(titles(open_file(&path, theirs()).expect("the card's")), 3);
+    assert!(open_file(&path, Credentials::password(PASSWORD)).is_none());
     card::close();
 }
 
@@ -843,7 +903,7 @@ fn unusable_copies(app: &adw::Application) {
     all::<adw::PasswordEntryRow>(&question)[0].set_text("the old one");
     respond(&window, "merge");
     wait_until("the refusal", || {
-        toasted(&window, "Could not merge the file")
+        toasted(&window, "Could not merge the file: it is another safe")
     });
     settle(&database);
     assert!(!has_item(&database, "Set aside"));

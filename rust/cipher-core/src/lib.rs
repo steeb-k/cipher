@@ -49,7 +49,7 @@ pub use audit::{
     password_score, password_strength, Audit, AuditOptions, BadRange, BreachCheck, BreachError,
     BreachHash, BreachSource, Strength, BREACH_RANGE_URL,
 };
-pub use backup::Backup;
+pub use backup::{Backup, BackupKind};
 pub use code::{Otp, OtpAlgorithm, OtpError, OtpKind};
 pub use credentials::{Credentials, KeySource};
 pub use edit::{TimeField, Trashed};
@@ -68,7 +68,7 @@ pub use safe::{KdfSeed, NewSafe, NewSafeOptions, Safe};
 pub use search::{ListItem, SearchOptions, SortOrder};
 pub use session::{
     ChangeError, CreateError, ExitOutcome, ExternalChanges, OpenError, Problem, ProblemKind,
-    Report, Session, Status, Unlocked,
+    Report, Session, Status, Unlocked, ANOTHER_SAFE,
 };
 pub use storage::{CopyKind, Digest, FileStorage, ReplaceError, Signature, Storage};
 pub use time::Time;

@@ -82,3 +82,11 @@ harness = false
 [[test]]
 name = "firsthand"
 harness = false
+
+[[test]]
+name = "takeover"
+harness = false
+
+[[test]]
+name = "rekeyed"
+harness = false

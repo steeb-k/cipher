@@ -1,0 +1,78 @@
+{
+    "id": "io.github.steeb_k.Cipher",
+    "runtime": "org.gnome.Platform",
+    "runtime-version": "50",
+    "sdk": "org.gnome.Sdk",
+    "sdk-extensions": [
+        "org.freedesktop.Sdk.Extension.rust-stable"
+    ],
+    "command": "cipher",
+    "finish-args": [
+        "--device=all",
+        "--device=dri",
+        "--filesystem=~/.config/BraveSoftware/Brave-Browser/NativeMessagingHosts:create",
+        "--filesystem=~/.config/chromium/NativeMessagingHosts:create",
+        "--filesystem=~/.config/google-chrome/NativeMessagingHosts:create",
+        "--filesystem=~/.config/microsoft-edge/NativeMessagingHosts:create",
+        "--filesystem=~/.config/vivaldi/NativeMessagingHosts:create",
+        "--filesystem=~/.librewolf/native-messaging-hosts:create",
+        "--filesystem=~/.mozilla/native-messaging-hosts:create",
+        "--share=ipc",
+        "--share=network",
+        "--socket=fallback-x11",
+        "--socket=pcsc",
+        "--socket=wayland",
+        "--system-talk-name=net.reactivated.Fprint",
+        "--system-talk-name=org.freedesktop.login1",
+        "--talk-name=org.freedesktop.ScreenSaver",
+        "--talk-name=org.gnome.ScreenSaver",
+        "--talk-name=org.kde.StatusNotifierWatcher"
+    ],
+    "build-options": {
+        "append-path": "/usr/lib/sdk/rust-stable/bin",
+        "env": {
+            "CARGO_HOME": "/run/build/cipher/cargo"
+        }
+    },
+    "cleanup": [
+        "*.a",
+        "*.la",
+        "/include",
+        "/lib/cmake",
+        "/lib/pkgconfig",
+        "/man",
+        "/share/aclocal",
+        "/share/gtk-doc",
+        "/share/man",
+        "/share/doc",
+        "/share/pkgconfig"
+    ],
+    "modules": [
+        "rust-module-pcsc-lite.json",
+        "rust-module-opensc.json",
+        {
+            "name": "cipher",
+            "buildsystem": "meson",
+            "config-opts": [
+                "-Dprofile=default",
+                "-Drust=true",
+                "-Dcargo_offline=true"
+            ],
+            "sources": [
+                {
+                    "type": "dir",
+                    "path": "../",
+                    "skip": [
+                        "rust/target",
+                        "_build",
+                        ".flatpak",
+                        "flatpak/.flatpak-builder",
+                        ".flatpak-builder",
+                        ".claude"
+                    ]
+                },
+                "rust-cargo-sources.json"
+            ]
+        }
+    ]
+}

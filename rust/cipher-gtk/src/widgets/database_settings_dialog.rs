@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use adw::prelude::*;
 use adw::subclass::prelude::*;
+use cipher_core::{BackupKind, ProblemKind};
 use cipher_core::{BreachError, ChangeError, Kdf, OuterCipher, Strength, Uuid};
 use gettextrs::gettext;
 use gtk::{gio, glib};
@@ -197,27 +198,45 @@ glib::wrapper! {
 }
 
 pub const BACKUP_ROW: &str = "safe-backup";
+pub const DAILY_BACKUP_ROW: &str = "safe-daily-backup";
 
-/// Says in the dialog's row which backup there is.
-fn show_backup(session: &SafeSession, row: &adw::ActionRow, button: &gtk::Button) {
-    let backup = session.backup();
-    let (row, button) = (row.downgrade(), button.downgrade());
+/// The dialog's row for one of the backups, and its button.
+#[derive(Clone)]
+struct BackupRow {
+    kind: BackupKind,
+    row: glib::WeakRef<adw::ActionRow>,
+    button: glib::WeakRef<gtk::Button>,
+}
+
+/// Says in the dialog's rows which backups there are.
+fn show_backups(session: &SafeSession, rows: &[BackupRow]) {
+    let backups = session.backups();
+    let rows = rows.to_vec();
     glib::spawn_future_local(async move {
-        let (Some(Some(backup)), Some(row), Some(button)) =
-            (backup.await, row.upgrade(), button.upgrade())
-        else {
+        let Some(backups) = backups.await else {
             return;
         };
-        row.set_title(
-            &gettext("Backup from {date}").replace("{date}", &crate::backup::date(backup.written)),
-        );
-        let folder = backup.path.parent().map(shown_path).unwrap_or_default();
-        row.set_subtitle(
-            &gettext("Kept in {folder}. It opens with the password the safe had then.")
-                .replace("{folder}", &folder),
-        );
-        row.set_subtitle_selectable(true);
-        button.set_visible(true);
+        for shown in rows {
+            let (Some(row), Some(button)) = (shown.row.upgrade(), shown.button.upgrade()) else {
+                continue;
+            };
+            let Some(backup) = backups.iter().find(|backup| backup.kind == shown.kind) else {
+                continue;
+            };
+            let title = match backup.kind {
+                BackupKind::Recent => gettext("Backup from {date}"),
+                BackupKind::Daily => gettext("Daily Backup from {date}"),
+            };
+            row.set_title(&title.replace("{date}", &crate::backup::date(backup.written)));
+            let folder = backup.path.parent().map(shown_path).unwrap_or_default();
+            row.set_subtitle(
+                &gettext("Kept in {folder}. It opens with the password the safe had then.")
+                    .replace("{folder}", &folder),
+            );
+            row.set_subtitle_selectable(true);
+            row.set_visible(true);
+            button.set_visible(true);
+        }
     });
 }
 
@@ -292,7 +311,7 @@ impl DatabaseSettingsDialog {
         self.fill_backup(database);
     }
 
-    /// The backup taken before the first save, and a way to get a copy of it.
+    /// The backups taken before saves, and a way to get a copy of each.
     fn fill_backup(&self, database: &UnlockedDatabase) {
         let imp = self.imp();
         let Some(page) = imp
@@ -303,47 +322,42 @@ impl DatabaseSettingsDialog {
             return;
         };
         let group = adw::PreferencesGroup::new();
-        group.set_title(&gettext("Backup"));
-        let row = adw::ActionRow::new();
-        row.set_widget_name(BACKUP_ROW);
-        row.set_use_markup(false);
-        row.set_title(&gettext("No Backup Yet"));
-        row.set_subtitle(&gettext(
-            "One is made before the first save after unlocking",
-        ));
-        group.add(&row);
+        group.set_title(&gettext("Backups"));
+        let session = database.session();
+        let rows: Vec<BackupRow> = [
+            (BackupKind::Recent, BACKUP_ROW),
+            (BackupKind::Daily, DAILY_BACKUP_ROW),
+        ]
+        .into_iter()
+        .map(|(kind, name)| {
+            let row = adw::ActionRow::new();
+            row.set_widget_name(name);
+            row.set_use_markup(false);
+            if kind == BackupKind::Recent {
+                row.set_title(&gettext("No Backup Yet"));
+                row.set_subtitle(&gettext(
+                    "One is made before the first save after unlocking, and of each day",
+                ));
+            } else {
+                row.set_visible(false);
+            }
+            group.add(&row);
+            let button = self.backup_button(&session, kind);
+            row.add_suffix(&button);
+            BackupRow {
+                kind,
+                row: row.downgrade(),
+                button: button.downgrade(),
+            }
+        })
+        .collect();
         page.add(&group);
 
-        let session = database.session();
-        let button = gtk::Button::with_label(&gettext("Save a Copy…"));
-        button.set_valign(gtk::Align::Center);
-        button.set_visible(false);
-        row.add_suffix(&button);
-        let weak = self.downgrade();
-        let copied = session.clone();
-        button.connect_clicked(move |_| {
-            let Some(dialog) = weak.upgrade() else {
-                return;
-            };
-            let Some(window) = dialog.root().and_downcast::<Window>() else {
-                return;
-            };
-            let weak = dialog.downgrade();
-            crate::backup::choose_and_save(&window, &copied, move |message| {
-                if let Some(dialog) = weak.upgrade() {
-                    dialog.add_toast(adw::Toast::new(message));
-                }
-            });
-        });
-
-        show_backup(&session, &row, &button);
+        show_backups(&session, &rows);
         // The first save may come while the dialog is open.
-        let (weak_row, weak_button) = (row.downgrade(), button.downgrade());
         let handler = session.connect_notify_local(Some("dirty"), move |session, _| {
-            if let (Some(row), Some(button)) = (weak_row.upgrade(), weak_button.upgrade()) {
-                if !session.is_dirty() {
-                    show_backup(session, &row, &button);
-                }
+            if !session.is_dirty() {
+                show_backups(session, &rows);
             }
         });
         let handler = RefCell::new(Some(handler));
@@ -352,6 +366,29 @@ impl DatabaseSettingsDialog {
                 session.disconnect(handler);
             }
         });
+    }
+
+    fn backup_button(&self, session: &SafeSession, kind: BackupKind) -> gtk::Button {
+        let button = gtk::Button::with_label(&gettext("Save a Copy…"));
+        button.set_valign(gtk::Align::Center);
+        button.set_visible(false);
+        let weak = self.downgrade();
+        let session = session.clone();
+        button.connect_clicked(move |_| {
+            let Some(dialog) = weak.upgrade() else {
+                return;
+            };
+            let Some(window) = dialog.root().and_downcast::<Window>() else {
+                return;
+            };
+            let weak = dialog.downgrade();
+            crate::backup::choose_and_save(&window, &session, kind, move |message| {
+                if let Some(dialog) = weak.upgrade() {
+                    dialog.add_toast(adw::Toast::new(message));
+                }
+            });
+        });
+        button
     }
 
     fn fill_statistics(&self, database: &UnlockedDatabase) {
@@ -604,8 +641,46 @@ impl DatabaseSettingsDialog {
         });
     }
 
-    fn could_not_apply(&self) {
-        self.add_toast(adw::Toast::new(&gettext("Could not apply changes")));
+    /// The entries keep what was typed.
+    fn could_not_apply(&self, cause: &str) -> adw::Toast {
+        let message = gettext("Could not apply changes: {cause}").replace("{cause}", cause);
+        let toast = adw::Toast::new(&message);
+        toast.set_use_markup(false);
+        self.add_toast(toast.clone());
+        toast
+    }
+
+    /// The same for what the safe itself refused.
+    fn could_not_set(&self, error: &CredentialsError) {
+        let (cause, unwritten) = match error {
+            CredentialsError::Token(err) => (crate::causes::token(err), false),
+            CredentialsError::Change(ChangeError::Locked) => (gettext("the safe is locked"), false),
+            CredentialsError::Change(ChangeError::SeedChanged) => {
+                (gettext("the safe was changed elsewhere"), false)
+            }
+            CredentialsError::Change(ChangeError::Refused(cause)) => (cause.clone(), false),
+            CredentialsError::Change(
+                ChangeError::Failed(problem) | ChangeError::ChangedButUnsaved(problem),
+            ) => (
+                crate::causes::problem(&problem.kind),
+                matches!(
+                    problem.kind,
+                    ProblemKind::WriteFailed(..)
+                        | ProblemKind::Unverified(_)
+                        | ProblemKind::Missing
+                ),
+            ),
+        };
+        let toast = self.could_not_apply(&cause);
+        if unwritten {
+            toast.set_button_label(Some(&gettext("Save a _Copy…")));
+            let weak = self.downgrade();
+            toast.connect_button_clicked(move |_| {
+                if let Some(database) = weak.upgrade().and_then(|dialog| dialog.database()) {
+                    database.save_copy();
+                }
+            });
+        }
     }
 
     async fn change_credentials(&self) {
@@ -647,7 +722,11 @@ impl DatabaseSettingsDialog {
         if password.is_keep() && (!parts_change || !(has_password || keeps_a_key)) {
             imp.new_password_entry.add_css_class("error");
             imp.confirm_password_entry.add_css_class("error");
-            self.could_not_apply();
+            self.could_not_apply(&if password.is_keep() && !parts_change {
+                gettext("enter a new password or change a key")
+            } else {
+                gettext("the safe needs a password or a key")
+            });
             return;
         }
         // The safe may have been locked while the question was open.
@@ -675,11 +754,12 @@ impl DatabaseSettingsDialog {
                 imp.has_password.set(None);
                 self.fill_details(&database);
             }
-            other => {
-                if let Some(Err(err)) = other {
-                    log::error!("Could not set credentials: {err}");
-                }
-                self.could_not_apply();
+            Some(Err(err)) => {
+                log::error!("Could not set credentials: {err}");
+                self.could_not_set(&err);
+            }
+            None => {
+                self.could_not_apply(&gettext("the safe is locked"));
             }
         }
     }

@@ -877,7 +877,10 @@ impl EntryPage {
             };
             if let Err(err) = write_private(&file, data.to_vec()).await {
                 log::error!("Could not store attachment: {err}");
-                database.toast(&gettext("Could not store attachment"));
+                database.toast(
+                    &gettext("Could not store attachment: {cause}")
+                        .replace("{cause}", &err.to_string()),
+                );
             }
         });
     }
@@ -939,12 +942,16 @@ impl EntryPage {
                 Ok(()) => gtk::FileLauncher::new(Some(&file))
                     .launch_future(window.as_ref())
                     .await
+                    .or_else(unless_dismissed)
                     .map_err(|err| err.to_string()),
                 Err(err) => Err(err),
             };
             if let Err(err) = launched {
                 log::error!("Could not load attachment: {err}");
-                database.toast(&gettext("Could not load attachment"));
+                database.toast(
+                    &gettext("Could not load attachment: {cause}")
+                        .replace("{cause}", &err.to_string()),
+                );
             }
         });
     }
@@ -1020,9 +1027,12 @@ impl EntryPage {
             window.as_ref(),
             gio::Cancellable::NONE,
             move |result| {
-                if let Err(err) = result {
+                // Choosing no program when asked for one is no error.
+                if let Err(err) = result.or_else(unless_dismissed) {
                     log::error!("Could not launch uri: {err}");
-                    database.toast(&gettext("Could not open URL"));
+                    database.toast(
+                        &gettext("Could not open URL: {cause}").replace("{cause}", err.message()),
+                    );
                 }
             },
         );
@@ -1066,6 +1076,13 @@ async fn write_private(file: &gio::File, data: Vec<u8>) -> Result<(), glib::Erro
     .await
     .map(|_| ())
     .map_err(|(_, err)| err)
+}
+
+fn unless_dismissed(err: glib::Error) -> Result<(), glib::Error> {
+    match err.matches(gtk::DialogError::Dismissed) {
+        true => Ok(()),
+        false => Err(err),
+    }
 }
 
 /// What a browser can be given for the entry's address: an address without a

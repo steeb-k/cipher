@@ -68,9 +68,22 @@ jobs:
           runuser -u builder -- env HOME=/home/builder sh -c
           'cd rust && cargo build --workspace --locked && cargo test --workspace --locked'
 
+  # Both are only artifacts of this run; nothing here publishes.
   flatpak:
-    name: Development Flatpak (x86_64)
+    name: ${{ matrix.name }} Flatpak (x86_64)
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Development
+            id: io.github.steeb_k.Cipher.Devel
+            manifest: io.github.steeb_k.Cipher.Devel.rust.json
+            branch: devel
+          - name: Release
+            id: io.github.steeb_k.Cipher
+            manifest: io.github.steeb_k.Cipher.rust.json
+            branch: stable
     container:
       image: ghcr.io/flathub-infra/flatpak-github-actions:gnome-50
       options: --privileged
@@ -80,8 +93,10 @@ jobs:
 
       - uses: flatpak/flatpak-github-actions/flatpak-builder@v6
         with:
-          manifest-path: flatpak/io.github.steeb_k.Cipher.Devel.rust.json
-          bundle: io.github.steeb_k.Cipher.Devel-x86_64.flatpak
-          artifact-name: io.github.steeb_k.Cipher.Devel-x86_64.flatpak
+          manifest-path: flatpak/${{ matrix.manifest }}
+          bundle: ${{ matrix.id }}-x86_64.flatpak
+          artifact-name: ${{ matrix.id }}-rust-x86_64.flatpak
+          # One cache for each manifest.
+          cache-key: flatpak-rust-${{ matrix.id }}-${{ github.sha }}
           arch: x86_64
-          branch: devel
+          branch: ${{ matrix.branch }}

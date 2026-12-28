@@ -7,12 +7,13 @@ use std::time::{Duration, Instant};
 use adw::prelude::*;
 use adw::subclass::prelude::*;
 use cipher_core::{ProblemKind, Status};
-use gettextrs::gettext;
+use gettextrs::{gettext, ngettext};
 use gtk::{gio, glib};
 
 use super::UnlockedDatabase;
 use crate::config_manager;
-use crate::safe::{same_file, SafeSession, SyncOutcome};
+use crate::provider::rows::ProviderRows;
+use crate::safe::{same_file, Key, Merged, SafeSession, SyncOutcome};
 use crate::widgets::window::Window;
 
 /// Save this long after the last change, but no later than [`SAVE_DELAY_MAX`]
@@ -45,6 +46,8 @@ pub struct State {
     saved_quietly: Cell<bool>,
     /// The problem that has been reported.
     announced: RefCell<Option<ProblemKind>>,
+    /// The key providers in the question for another password.
+    asked: RefCell<Option<ProviderRows>>,
 }
 
 /// Whether the trouble is with what the file holds, rather than with writing.
@@ -53,6 +56,108 @@ fn is_conflict(kind: &ProblemKind) -> bool {
         kind,
         ProblemKind::Unreadable(_) | ProblemKind::Unmergeable(_) | ProblemKind::SeedChanged
     )
+}
+
+/// Whether another password may be what helps with a changed file. After
+/// [`ProblemKind::SeedChanged`] the YubiKey is asked first, by a save and by
+/// "Try Again"; if that does not do it, the password may have changed as well.
+fn may_need_password(kind: Option<&ProblemKind>) -> bool {
+    needs_password(kind) || matches!(kind, Some(ProblemKind::SeedChanged))
+}
+
+/// Whether the file has another password or key.
+fn needs_password(kind: Option<&ProblemKind>) -> bool {
+    matches!(
+        kind,
+        Some(ProblemKind::Unreadable(
+            cipher_core::OpenError::WrongCredentials
+        ))
+    )
+}
+
+/// What a merge from a file did, for the user.
+fn merge_message(merged: Merged) -> String {
+    if !merged.is_copy {
+        gettext("File merged into the safe")
+    } else if !merged.changed {
+        gettext("That file is a copy of this safe, with nothing new in it")
+    } else if merged.entries == 0 {
+        gettext("Merged a copy of this safe: only groups, older versions or settings changed")
+    } else {
+        let count = u32::try_from(merged.entries).unwrap_or(u32::MAX);
+        ngettext(
+            "Merged a copy of this safe: {n} entry changed",
+            "Merged a copy of this safe: {n} entries changed",
+            count,
+        )
+        .replace("{n}", &count.to_string())
+    }
+}
+
+/// The password, and what else it takes to open a file that the safe's key
+/// does not. What was entered stays while it is asked again.
+struct KeyForm {
+    content: gtk::Box,
+    password: adw::PasswordEntryRow,
+    rows: ProviderRows,
+}
+
+impl KeyForm {
+    fn new(file: &std::path::Path) -> Self {
+        let (list, password) = crate::provider::rows::password_list(&gettext("Password"));
+        let rows = ProviderRows::for_unlocking(Some(file));
+        let group = adw::PreferencesGroup::new();
+        rows.add_to(&group);
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        content.append(&list);
+        content.append(&group);
+        Self {
+            content,
+            password,
+            rows,
+        }
+    }
+
+    fn refused(&self, page: &UnlockedDatabase) {
+        self.password.add_css_class("error");
+        page.toast(&gettext("That password or key does not open it"));
+    }
+
+    /// `None` when the user gives up.
+    async fn ask(&self, page: &UnlockedDatabase, heading: &str, body: &str) -> Option<Key> {
+        loop {
+            let window = page.window()?;
+            let dialog = adw::AlertDialog::new(Some(heading), Some(body));
+            dialog.set_widget_name(KEY_DIALOG);
+            dialog.set_extra_child(Some(&self.content));
+            dialog.add_response("cancel", &gettext("_Cancel"));
+            dialog.add_response("merge", &gettext("_Merge"));
+            dialog.set_response_appearance("merge", adw::ResponseAppearance::Suggested);
+            dialog.set_default_response(Some("merge"));
+            dialog.set_close_response("cancel");
+            dialog.set_focus(Some(&self.password));
+            page.imp().sync.asked.replace(Some(self.rows.clone()));
+            let answer = dialog.clone().choose_future(Some(&window)).await;
+            page.imp().sync.asked.take();
+            // It goes into the next dialog, if there is one.
+            dialog.set_extra_child(gtk::Widget::NONE);
+            if answer != "merge" {
+                return None;
+            }
+            self.password.remove_css_class("error");
+            let password = zeroize::Zeroizing::new(self.password.text().to_string());
+            match self.rows.key(password).await {
+                Ok(key) => {
+                    // The row that would say so is not on screen anymore.
+                    if key.token.is_some() {
+                        page.toast(&gettext("Touch YubiKey"));
+                    }
+                    return Some(key);
+                }
+                Err(err) => page.toast(&err.message()),
+            }
+        }
+    }
 }
 
 /// What the banner says while changes are held that cannot be saved.
@@ -317,10 +422,7 @@ impl UnlockedDatabase {
         }
         log::warn!("Problem with the safe's file: {kind}");
         if !session.is_dirty() {
-            // Nothing is held here, so there is nothing to act on.
-            self.toast(&gettext(
-                "Could not load changes made to the safe elsewhere",
-            ));
+            self.say_not_loaded();
         } else if !is_conflict(&kind) {
             self.toast(&gettext("Could not save Safe"));
         }
@@ -378,6 +480,10 @@ impl UnlockedDatabase {
             dialog.add_response("discard", &gettext("_Quit Without Saving"));
             dialog.set_response_appearance("discard", adw::ResponseAppearance::Destructive);
         }
+        // The other password is all that stands between the two.
+        if conflict && may_need_password(session.current_problem().map(|p| p.kind).as_ref()) {
+            dialog.add_response("password", &gettext("_Enter Its Password…"));
+        }
         if conflict {
             dialog.add_response("overwrite", &gettext("_Overwrite Theirs"));
             dialog.set_response_appearance("overwrite", adw::ResponseAppearance::Destructive);
@@ -409,10 +515,151 @@ impl UnlockedDatabase {
             }
             "overwrite" => page.overwrite_theirs(),
             "load" => page.load_theirs(),
+            "password" => page.ask_their_password(),
             "copy" => page.save_copy(),
             _ => {}
         });
         dialog.present(Some(&window));
+    }
+
+    /// A change made elsewhere could not be read, and nothing here is unsaved.
+    fn say_not_loaded(&self) {
+        let weak = self.downgrade();
+        self.toast_with_button(
+            &gettext("Could not load changes made to the safe elsewhere"),
+            &gettext("_Try Again"),
+            move || {
+                if let Some(page) = weak.upgrade() {
+                    page.load_again();
+                }
+            },
+        );
+    }
+
+    fn load_again(&self) {
+        if !self.is_live() || self.session().is_locked() {
+            return;
+        }
+        let session = self.session();
+        // Asked for by the user, so a YubiKey may want to be touched.
+        let outcome = session.synchronize(true, false, true);
+        let weak = self.downgrade();
+        self.spawn(async move {
+            let (Some(outcome), Some(page)) = (outcome.await, weak.upgrade()) else {
+                return;
+            };
+            let kind = session.current_problem().map(|problem| problem.kind);
+            match kind {
+                None => page.report(&outcome, false),
+                // Trying again would not help with this one.
+                kind if may_need_password(kind.as_ref()) => page.ask_their_password(),
+                Some(_) => page.say_not_loaded(),
+            }
+        });
+    }
+
+    fn toast_with_button(&self, message: &str, label: &str, clicked: impl Fn() + 'static) {
+        if let Some(window) = self.window() {
+            window.notify_with_button(message, label, move |_| clicked());
+        }
+    }
+
+    /// The key providers in the question for another password, while it is
+    /// open.
+    pub fn key_question_rows(&self) -> Option<ProviderRows> {
+        self.imp().sync.asked.borrow().clone()
+    }
+
+    /// The safe was given another password or key elsewhere.
+    fn ask_their_password(&self) {
+        if !self.is_live() {
+            return;
+        }
+        // Two could be asked for by a message and by the banner.
+        let asking = self
+            .window()
+            .and_then(|window| window.visible_dialog())
+            .is_some_and(|dialog| dialog.widget_name() == KEY_DIALOG);
+        if asking {
+            return;
+        }
+        let path = self.session().path();
+        let form = KeyForm::new(&path);
+        let weak = self.downgrade();
+        self.spawn(async move {
+            loop {
+                let Some(page) = weak.upgrade() else {
+                    return;
+                };
+                let body = gettext(
+                    "The safe was given another password or key elsewhere. Enter it to merge both sets of changes. It is then the safe\u{2019}s password here too.",
+                );
+                let heading = gettext("Password of the Changed Safe");
+                let Some(key) = form.ask(&page, &heading, &body).await else {
+                    return;
+                };
+                let session = page.session();
+                match session.reopen_with_key(key).await {
+                    Some(Ok(())) => {
+                        crate::unlock_database::remember(
+                            &session.path(),
+                            Some(form.rows.clone()),
+                            true,
+                        );
+                        page.toast(&gettext("Merged with changes made elsewhere"));
+                        // It was a save that found the other password.
+                        page.synchronize(false, Some(true), None);
+                        return;
+                    }
+                    Some(Err(kind)) if needs_password(Some(&kind)) => form.refused(&page),
+                    Some(Err(kind)) => {
+                        page.toast(
+                            &gettext("Could not merge the file: {cause}")
+                                .replace("{cause}", &crate::causes::problem(&kind)),
+                        );
+                        return;
+                    }
+                    None => return,
+                }
+            }
+        });
+    }
+
+    /// A file to merge that the safe's key does not open.
+    fn ask_password_of_file(&self, source: std::path::PathBuf, other_safe: bool) {
+        let form = KeyForm::new(&source);
+        let name = source
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let weak = self.downgrade();
+        self.spawn(async move {
+            loop {
+                let Some(page) = weak.upgrade() else {
+                    return;
+                };
+                let body = gettext(
+                    "{name} does not open with this safe\u{2019}s password. Enter what it takes to open it, to merge it.",
+                )
+                .replace("{name}", &name);
+                let heading = gettext("Password of the Other File");
+                let Some(key) = form.ask(&page, &heading, &body).await else {
+                    return;
+                };
+                let merged = page
+                    .session()
+                    .merge_file(source.clone(), other_safe, Some(key.clone()))
+                    .await;
+                match merged {
+                    Some(Err(kind)) if needs_password(Some(&kind)) => form.refused(&page),
+                    Some(result) => {
+                        page.after_merge(source, result, Some(key));
+                        return;
+                    }
+                    None => return,
+                }
+            }
+        });
     }
 
     fn overwrite_theirs(&self) {
@@ -436,13 +683,27 @@ impl UnlockedDatabase {
                 Status::Written | Status::Unchanged => {
                     page.toast(&gettext("Loaded their version"));
                 }
-                _ => page.toast(&gettext("Their version could not be opened")),
+                _ => {
+                    page.toast(&gettext("Their version could not be opened"));
+                    // Back to the choices there are.
+                    page.show_unsaved_dialog(false);
+                }
+            }
+        });
+    }
+
+    /// A toast that leads back to the choosing of a file.
+    fn say_choose_another(&self, message: &str, choose: fn(&Self)) {
+        let weak = self.downgrade();
+        self.toast_with_button(message, &gettext("_Choose Another"), move || {
+            if let Some(page) = weak.upgrade() {
+                choose(&page);
             }
         });
     }
 
     /// Writes what is in memory to a file of the user's choosing.
-    pub(super) fn save_copy(&self) {
+    pub(crate) fn save_copy(&self) {
         let Some(window) = self.window() else {
             return;
         };
@@ -461,7 +722,10 @@ impl UnlockedDatabase {
             gio::Cancellable::NONE,
             move |result| match result.map(|file| file.path()) {
                 Ok(Some(destination)) => page.save_copy_to(destination),
-                Ok(None) => page.toast(&gettext("File does not have a valid path")),
+                Ok(None) => page.say_choose_another(
+                    &gettext("File does not have a valid path"),
+                    UnlockedDatabase::save_copy,
+                ),
                 Err(err) => {
                     if !err.matches(gtk::DialogError::Dismissed) {
                         log::error!("Could not save a copy: {err}");
@@ -476,7 +740,7 @@ impl UnlockedDatabase {
             return;
         }
         if same_file(&destination, &self.session().path()) {
-            self.toast(&gettext("That is the safe that is open"));
+            self.say_choose_another(&gettext("That is the safe that is open"), Self::save_copy);
             return;
         }
         let written = self.session().export_to(destination);
@@ -489,7 +753,16 @@ impl UnlockedDatabase {
                 Ok(()) => page.toast(&gettext("Copy saved")),
                 Err(err) => {
                     log::error!("Could not save the copy: {err}");
-                    page.toast(&gettext("Could not save the copy"));
+                    let weak = page.downgrade();
+                    page.toast_with_button(
+                        &gettext("Could not save the copy: {cause}").replace("{cause}", &err),
+                        &gettext("Save a _Copy…"),
+                        move || {
+                            if let Some(page) = weak.upgrade() {
+                                page.save_copy();
+                            }
+                        },
+                    );
                 }
             }
         });
@@ -508,7 +781,10 @@ impl UnlockedDatabase {
             gio::Cancellable::NONE,
             move |result| match result.map(|file| file.path()) {
                 Ok(Some(source)) => page.merge_file(source),
-                Ok(None) => page.toast(&gettext("File does not have a valid path")),
+                Ok(None) => page.say_choose_another(
+                    &gettext("File does not have a valid path"),
+                    UnlockedDatabase::merge_from_file,
+                ),
                 Err(err) => {
                     if !err.matches(gtk::DialogError::Dismissed) {
                         log::error!("Could not open the file to merge: {err}");
@@ -519,42 +795,63 @@ impl UnlockedDatabase {
     }
 
     pub fn merge_file(&self, source: std::path::PathBuf) {
-        self.merge_file_from(source, false);
+        self.merge_file_from(source, false, None);
     }
 
-    fn merge_file_from(&self, source: std::path::PathBuf, other_safe: bool) {
+    fn merge_file_from(&self, source: std::path::PathBuf, other_safe: bool, key: Option<Key>) {
         if !self.is_live() {
             return;
         }
         if same_file(&source, &self.session().path()) {
-            self.toast(&gettext("That is the safe that is open"));
+            self.say_choose_another(
+                &gettext("That is the safe that is open"),
+                Self::merge_from_file,
+            );
             return;
         }
-        let merged = self.session().merge_file(source.clone(), other_safe);
+        let merged = self
+            .session()
+            .merge_file(source.clone(), other_safe, key.clone());
         let weak = self.downgrade();
         self.spawn(async move {
             let (Some(result), Some(page)) = (merged.await, weak.upgrade()) else {
                 return;
             };
             match result {
-                Ok(None) => page.ask_to_merge_another_safe(source),
-                Ok(Some(_)) => {
-                    page.toast(&gettext("File merged into the safe"));
-                    page.synchronize(false, None, None);
+                Err(kind) if needs_password(Some(&kind)) => {
+                    page.ask_password_of_file(source, other_safe);
                 }
-                Err(ProblemKind::Unreadable(cipher_core::OpenError::WrongCredentials)) => {
-                    page.toast(&gettext("The file does not open with this safe's password"));
-                }
-                Err(err) => {
-                    log::error!("Could not merge the file: {err}");
-                    page.toast(&gettext("Could not merge the file"));
-                }
+                result => page.after_merge(source, result, key),
             }
         });
     }
 
+    fn after_merge(
+        &self,
+        source: std::path::PathBuf,
+        result: Result<Option<Merged>, ProblemKind>,
+        // What opened the file, if the safe's own key did not.
+        key: Option<Key>,
+    ) {
+        match result {
+            Ok(None) => self.ask_to_merge_another_safe(source, key),
+            Ok(Some(merged)) => {
+                self.toast(&merge_message(merged));
+                self.synchronize(false, None, None);
+            }
+            Err(kind) => {
+                log::error!("Could not merge the file: {kind}");
+                self.say_choose_another(
+                    &gettext("Could not merge the file: {cause}")
+                        .replace("{cause}", &crate::causes::problem(&kind)),
+                    Self::merge_from_file,
+                );
+            }
+        }
+    }
+
     /// Python merges another safe in without a word.
-    fn ask_to_merge_another_safe(&self, source: std::path::PathBuf) {
+    fn ask_to_merge_another_safe(&self, source: std::path::PathBuf, key: Option<Key>) {
         let Some(window) = self.window() else {
             return;
         };
@@ -580,7 +877,7 @@ impl UnlockedDatabase {
         let weak = self.downgrade();
         dialog.connect_response(Some("merge"), move |_, _| {
             if let Some(page) = weak.upgrade() {
-                page.merge_file_from(source.clone(), true);
+                page.merge_file_from(source.clone(), true, key.clone());
             }
         });
         dialog.present(Some(&window));
@@ -588,4 +885,5 @@ impl UnlockedDatabase {
 }
 
 pub const OTHER_SAFE_DIALOG: &str = "merge-another-safe";
+pub const KEY_DIALOG: &str = "other-file-key";
 const UNSAVED_DIALOG: &str = "unsaved-changes";

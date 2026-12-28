@@ -16,15 +16,18 @@ pub fn recent_files_menu(recents: &RecentManager) -> Option<gio::Menu> {
     }
     let section = gio::Menu::new();
     for file in items.iter().rev() {
+        // One without a path cannot be opened. Python lists it as "None".
+        let Some(path) = file.path() else {
+            continue;
+        };
         let name = file.basename().unwrap_or_default();
-        // Python formats a missing path as "None".
-        let path = file
-            .path()
-            .map_or_else(|| "None".into(), |p| p.to_string_lossy().into_owned());
         section.append(
             Some(&name.to_string_lossy()),
-            Some(&format!("win.open_database::{path}")),
+            Some(&format!("win.open_database::{}", path.to_string_lossy())),
         );
+    }
+    if section.n_items() == 0 {
+        return None;
     }
     let menu = gio::Menu::new();
     menu.append_section(Some(&gettext("Recent Files")), &section);

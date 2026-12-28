@@ -607,7 +607,21 @@ impl UnlockDatabase {
 
     fn on_token_missing(&self, window: &Window) {
         let imp = self.imp();
-        window.send_notification(&gettext("The YubiKey used for this safe is not connected"));
+        let weak = self.downgrade();
+        window.notify_with_button(
+            &gettext(
+                "The YubiKey used for this safe is not connected. Connect it, then unlock again.",
+            ),
+            &gettext("_Retry"),
+            // With what was typed, which is still there.
+            move |window| {
+                if let Some(page) = weak.upgrade() {
+                    if window.unlock_page().as_ref() == Some(&page) {
+                        page.unlock();
+                    }
+                }
+            },
+        );
         imp.password_entry.grab_focus();
     }
 
@@ -649,12 +663,14 @@ impl UnlockDatabase {
         self.unlock();
     }
 
-    /// With nothing set aside, there may still be the backup taken before the
-    /// last saves. Only a copy of it is handed out.
+    /// With nothing set aside, there may still be a backup taken before the
+    /// last saves. Only a copy of one is handed out.
     async fn offer_backup(&self, session: &SafeSession, missing: bool) {
-        let Some(Some(backup)) = session.backup().await else {
+        let backups = session.backups().await.unwrap_or_default();
+        let Some(newest) = backups.first() else {
             return;
         };
+        let older = backups.get(1);
         let trouble = if missing {
             gettext("The safe\u{2019}s file cannot be found.")
         } else {
@@ -663,25 +679,36 @@ impl UnlockDatabase {
         let offer = gettext(
             "Cipher kept a backup of it from {date}. You can save a copy of the backup under a new name and open that, with the password the safe had then.\n\nIf the file may still be on its way from another device, cancel and try again later.",
         )
-        .replace("{date}", &crate::backup::date(backup.written));
-        let dialog = adw::AlertDialog::new(
-            Some(&gettext("Save a Copy of the Backup?")),
-            Some(&format!("{trouble} {offer}")),
-        );
+        .replace("{date}", &crate::backup::date(newest.written));
+        let mut body = format!("{trouble} {offer}");
+        if let Some(older) = older {
+            let also = gettext(
+                "There is also an older backup from {date}, which opens with the password the safe had at that time.",
+            )
+            .replace("{date}", &crate::backup::date(older.written));
+            body = format!("{body}\n\n{also}");
+        }
+        let dialog =
+            adw::AlertDialog::new(Some(&gettext("Save a Copy of the Backup?")), Some(&body));
         dialog.set_widget_name(BACKUP_DIALOG);
         dialog.add_response("cancel", &gettext("_Cancel"));
+        if older.is_some() {
+            dialog.add_response("older", &gettext("Save the _Older One…"));
+        }
         dialog.add_response("copy", &gettext("Save a _Copy…"));
         dialog.set_response_appearance("copy", adw::ResponseAppearance::Suggested);
         dialog.set_default_response(Some("cancel"));
         dialog.set_close_response("cancel");
-        if dialog.choose_future(Some(self)).await != "copy" {
-            return;
-        }
-        let Some(window) = self.imp().window.upgrade() else {
+        let chosen = match dialog.choose_future(Some(self)).await.as_str() {
+            "copy" => Some(newest),
+            "older" => older,
+            _ => None,
+        };
+        let (Some(chosen), Some(window)) = (chosen, self.imp().window.upgrade()) else {
             return;
         };
         let weak = window.downgrade();
-        crate::backup::choose_and_save(&window, session, move |message| {
+        crate::backup::choose_and_save(&window, session, chosen.kind, move |message| {
             if let Some(window) = weak.upgrade() {
                 window.send_notification(message);
             }
@@ -705,7 +732,13 @@ impl UnlockDatabase {
             imp.password_entry.set_text("");
         } else {
             imp.copies.borrow_mut().clear();
-            window.send_notification(&gettext("The recovery copy could not be opened"));
+            let cause = match err {
+                UnlockError::Open(err) => crate::causes::open(err),
+                UnlockError::Token(err) => crate::causes::token(err),
+            };
+            window.send_notification(
+                &gettext("No recovery copy could be opened: {cause}").replace("{cause}", &cause),
+            );
         }
         imp.password_entry.grab_focus();
     }
@@ -719,8 +752,8 @@ impl UnlockDatabase {
                 self.on_token_missing(window);
                 return;
             }
-            UnlockError::Token(_) => {
-                window.send_notification(&gettext("Failed to generate composite key"));
+            UnlockError::Token(err) => {
+                window.send_notification(&crate::causes::token(err));
                 imp.password_entry.grab_focus();
                 return;
             }
@@ -903,6 +936,8 @@ async fn offer_unmerged(window: &Window, session: &SafeSession, copies: Vec<Copy
         dialog.set_response_appearance("merge", adw::ResponseAppearance::Suggested);
         dialog.set_default_response(Some("merge"));
         dialog.set_close_response("later");
+        // Or it is on a button, which a space in the password presses.
+        dialog.set_focus(Some(&entry));
         if dialog.choose_future(Some(window)).await != "merge" {
             return;
         }
@@ -916,8 +951,13 @@ async fn offer_unmerged(window: &Window, session: &SafeSession, copies: Vec<Copy
             Some(Err(cipher_core::ProblemKind::Unreadable(OpenError::WrongCredentials))) => {
                 window.send_notification(&gettext("The copy does not open with that password"));
             }
-            _ => {
-                window.send_notification(&gettext("Could not merge the file"));
+            other => {
+                let message = match other {
+                    Some(Err(kind)) => gettext("Could not merge the file: {cause}")
+                        .replace("{cause}", &crate::causes::problem(&kind)),
+                    _ => gettext("Could not merge the file"),
+                };
+                window.send_notification(&message);
                 next = copies.next();
             }
         }
@@ -926,7 +966,7 @@ async fn offer_unmerged(window: &Window, session: &SafeSession, copies: Vec<Copy
 
 /// `add_to_history`: the recent list, the safe to reopen and, if wanted, the
 /// key providers it was opened with.
-fn remember(path: &Path, rows: Option<ProviderRows>, rows_used: bool) {
+pub(crate) fn remember(path: &Path, rows: Option<ProviderRows>, rows_used: bool) {
     let file = gio::File::for_path(path);
     let uri = file.uri();
     RecentManager::new().add_item(&file);

@@ -6,7 +6,7 @@
 mod selection;
 mod sync;
 
-pub use sync::OTHER_SAFE_DIALOG;
+pub use sync::{KEY_DIALOG, OTHER_SAFE_DIALOG};
 
 use std::collections::HashMap;
 use std::path::PathBuf;

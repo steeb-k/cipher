@@ -212,3 +212,54 @@ impl Installation {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+
+    fn finish_args(manifest: &str) -> Vec<String> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../flatpak")
+            .join(manifest);
+        let found: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        found["finish-args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|arg| arg.as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    /// The release manifest lets the sandbox write where this module registers,
+    /// as the Python application's does, and grants nothing else beyond what
+    /// the development one does.
+    #[test]
+    fn the_release_flatpak_can_register_and_no_more() {
+        let devel = finish_args("io.github.steeb_k.Cipher.Devel.rust.json");
+        let release = finish_args("io.github.steeb_k.Cipher.rust.json");
+        let python = finish_args("io.github.steeb_k.Cipher.json");
+        let mut registering: Vec<String> = default_targets(Path::new("~"))
+            .iter()
+            .map(|target| format!("--filesystem={}:create", target.directory.display()))
+            .collect();
+        registering.sort();
+        let filesystems = |args: &[String]| {
+            let mut found: Vec<String> = args
+                .iter()
+                .filter(|arg| arg.starts_with("--filesystem="))
+                .cloned()
+                .collect();
+            found.sort();
+            found
+        };
+        assert_eq!(filesystems(&release), registering);
+        assert_eq!(filesystems(&python), registering);
+        assert_eq!(filesystems(&devel), Vec::<String>::new());
+        let rest: Vec<String> = release
+            .into_iter()
+            .filter(|arg| !arg.starts_with("--filesystem="))
+            .collect();
+        assert_eq!(rest, devel);
+    }
+}

@@ -110,22 +110,31 @@ impl UnlockedDatabase {
         }
     }
 
+    /// Goes up until the group that is shown is none of `ids` and inside none
+    /// of them. Whether it had to.
+    fn leave_groups(&self, ids: &[Uuid]) -> bool {
+        let snapshot = self.snapshot();
+        let mut group = self.current_group();
+        let mut left = false;
+        while ids.iter().any(|id| snapshot.is_inside(group, *id)) {
+            let Some(parent) = snapshot.get(group).and_then(|item| item.parent) else {
+                break;
+            };
+            group = parent;
+            left = true;
+        }
+        if left {
+            self.browse(group);
+        }
+        left
+    }
+
     pub(super) fn delete_selection(&self) {
         if !self.is_live() {
             return;
         }
         let snapshot = self.snapshot();
         let selected = self.imp().selected.borrow().clone();
-        // A group that holds the one being looked at.
-        if selected
-            .iter()
-            .any(|id| snapshot.is_inside(self.current_group(), *id))
-        {
-            self.toast(&gettext(
-                "Operation aborted: deleting currently active group",
-            ));
-            return;
-        }
         let permanent = |id: Uuid| {
             snapshot
                 .recycle_bin
@@ -157,6 +166,9 @@ impl UnlockedDatabase {
             }) {
                 page.close_page();
             }
+            // A group that holds the one being looked at is left first.
+            let ids: Vec<Uuid> = elements.iter().map(|(id, _)| *id).collect();
+            page.leave_groups(&ids);
             page.delete_elements(elements.clone());
             page.clear_selection();
         };
@@ -193,16 +205,22 @@ impl UnlockedDatabase {
         if !self.is_live() {
             return;
         }
-        let snapshot = self.snapshot();
         let cut = self.imp().cut.borrow().clone();
-        let destination = self.current_group();
-        if cut.iter().any(|id| snapshot.is_inside(destination, *id)) {
-            self.toast(&gettext("Operation aborted: moving currently active group"));
-            self.clear_selection();
+        // Nothing moves into itself. Going up leaves it all cut, as neither the
+        // group above nor any other is what was asked for.
+        if self.leave_groups(&cut) {
+            self.toast(&gettext(
+                "A group cannot be moved into itself. Open another group and paste there.",
+            ));
             return;
         }
+        let destination = self.current_group();
         let done = self.edit(move |safe| {
             for id in cut {
+                // Deleted elsewhere since it was cut.
+                if safe.entry(id).is_none() && safe.group(id).is_none() {
+                    continue;
+                }
                 safe.move_to(id, destination)?;
             }
             Ok(())

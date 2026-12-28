@@ -17,7 +17,7 @@ use adw::prelude::*;
 use cipher_core::{Credentials, KeySource};
 use cipher_gtk::config_manager as settings;
 use cipher_gtk::safe::{Changes, SafeSession};
-use cipher_gtk::unlocked_database::OTHER_SAFE_DIALOG;
+use cipher_gtk::unlocked_database::{KEY_DIALOG, OTHER_SAFE_DIALOG};
 use cipher_gtk::widgets::window::{View, Window};
 use common::*;
 use gtk::{gio, glib};
@@ -963,6 +963,7 @@ fn merge_and_copy(app: &adw::Application) {
     assert_eq!(entry_titles(&copy), ["Mail"]);
     database.save_copy_to(path.clone());
     assert!(toasted(&window, "That is the safe that is open"));
+    wait_button(&window, "_Choose Another");
 
     let mut other = open_file(&copy, Credentials::password(PASSWORD)).unwrap();
     other.edit(|safe| {
@@ -972,7 +973,7 @@ fn merge_and_copy(app: &adw::Application) {
     other.save();
     database.merge_file(copy.clone());
     wait_until("the merge", || {
-        toasted(&window, "File merged into the safe")
+        toasted(&window, "Merged a copy of this safe: 1 entry changed")
     });
     wait_until("the save", || !database.session().is_dirty());
     assert_eq!(entry_titles(&path), ["Added to the copy", "Mail"]);
@@ -980,9 +981,9 @@ fn merge_and_copy(app: &adw::Application) {
     let stranger = scratch("stranger.kdbx");
     make_safe(&stranger, "not this one", |_, _| {});
     database.merge_file(stranger);
-    wait_until("the refusal", || {
-        toasted(&window, "The file does not open with this safe's password")
-    });
+    let asked: adw::AlertDialog = dialog(&window);
+    assert_eq!(asked.widget_name(), KEY_DIALOG);
+    respond(&window, "cancel");
 
     // Another safe that happens to have the same password: asked first.
     let other = scratch("another safe.kdbx");

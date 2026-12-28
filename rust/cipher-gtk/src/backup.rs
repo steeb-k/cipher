@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Getting at the backup of a safe: saying how old it is and saving a copy of
-//! it where the user chooses. It is never put over a safe from here. The backup
-//! itself is taken by `cipher_core::FileStorage`.
+//! Getting at the backups of a safe: saying how old each is and saving a copy
+//! of one where the user chooses. It is never put over a safe from here. The
+//! backups themselves are taken by `cipher_core::FileStorage`.
 
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use adw::prelude::*;
+use cipher_core::BackupKind;
 use gettextrs::gettext;
 use gtk::{gio, glib};
 
@@ -62,17 +63,26 @@ pub fn save_to(window: &Window, safe: &Path, backup: &Path, destination: &Path) 
     }
 }
 
-/// Asks where to put a copy of the backup of `session`'s safe, and tells `done`
+/// Asks where to put a copy of a backup of `session`'s safe, and tells `done`
 /// how it went.
-pub fn choose_and_save(window: &Window, session: &SafeSession, done: impl FnOnce(&str) + 'static) {
+pub fn choose_and_save(
+    window: &Window,
+    session: &SafeSession,
+    kind: BackupKind,
+    done: impl FnOnce(&str) + 'static,
+) {
     let stem = session
         .path()
         .file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())
         .unwrap_or_default();
+    let name = match kind {
+        BackupKind::Recent => format!("{stem} (backup).kdbx"),
+        BackupKind::Daily => format!("{stem} (daily backup).kdbx"),
+    };
     let chooser = gtk::FileDialog::builder()
         .title(gettext("Save a Copy"))
-        .initial_name(format!("{stem} (backup).kdbx"))
+        .initial_name(name)
         .build();
     let parent = window.clone();
     let session = session.clone();
@@ -82,7 +92,7 @@ pub fn choose_and_save(window: &Window, session: &SafeSession, done: impl FnOnce
         move |result| match result.map(|file| file.path()) {
             Ok(Some(destination)) => {
                 glib::spawn_future_local(async move {
-                    done(&save_latest_to(&parent, &session, &destination).await);
+                    done(&save_latest_to(&parent, &session, kind, &destination).await);
                 });
             }
             Ok(None) => done(&gettext("File does not have a valid path")),
@@ -95,10 +105,16 @@ pub fn choose_and_save(window: &Window, session: &SafeSession, done: impl FnOnce
     );
 }
 
-/// Copies the backup there is now: a save may have replaced the one that was
-/// there when it was offered.
-pub async fn save_latest_to(window: &Window, session: &SafeSession, destination: &Path) -> String {
-    match session.backup().await.flatten() {
+/// Copies the backup of this kind there is now: a save may have replaced the
+/// one that was there when it was offered.
+pub async fn save_latest_to(
+    window: &Window,
+    session: &SafeSession,
+    kind: BackupKind,
+    destination: &Path,
+) -> String {
+    let backups = session.backups().await.unwrap_or_default();
+    match backups.into_iter().find(|backup| backup.kind == kind) {
         Some(backup) => save_to(window, &session.path(), &backup.path, destination),
         None => gettext("The backup is not there anymore"),
     }

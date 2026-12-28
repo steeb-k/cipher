@@ -26,6 +26,9 @@ const ATTEMPTS: usize = 5;
 /// steps of two seconds, and nothing in use is coarser.
 const SETTLED: Duration = Duration::from_secs(2);
 
+/// What [`ProblemKind::Unmergeable`] says of a file that is not this safe's.
+pub const ANOTHER_SAFE: &str = "it is another safe";
+
 /// Why a safe could not be opened.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum OpenError {
@@ -266,6 +269,9 @@ struct Open {
     file_credentials: Credentials,
     /// The settings of the file, to tell which were changed here.
     file_settings: Settings,
+    /// Nothing was in the safe when it was opened, so that what two devices
+    /// have added since may have nothing in common.
+    began_blank: bool,
     /// The file as it was last read or written; `None` when it is to be
     /// created.
     baseline: Option<Seen>,
@@ -467,6 +473,7 @@ impl Open {
     fn new(safe: Safe, credentials: Credentials, baseline: Option<Seen>) -> Self {
         Self {
             file_settings: Settings::of(&safe),
+            began_blank: is_blank(&safe),
             safe,
             file_credentials: credentials,
             baseline,
@@ -490,6 +497,7 @@ impl Open {
             safe: self.safe.duplicate(),
             file_credentials: self.file_credentials.clone(),
             file_settings: self.file_settings,
+            began_blank: self.began_blank,
             baseline: self.baseline.clone(),
             rejected: self.rejected.clone(),
             dirty: self.dirty,
@@ -537,9 +545,17 @@ impl Open {
             },
         };
         let unmergeable = |error: Error| ProblemKind::Unmergeable(error.to_string());
-        // Somebody put another safe in this one's place. Merging would mix them.
-        if file.root_uuid().is_some() && file.root_uuid() != self.safe.root_uuid() {
-            return Err(ProblemKind::Unmergeable("it is another safe".to_owned()));
+        // Somebody put another safe in this one's place. Merging would mix them,
+        // and with `theirs` this one would get the other's password. The root
+        // group tells, unless it is the one that the Python application gives
+        // every safe; then something else has to be in both. A file with a new
+        // password and nothing in it is no better, unless nothing is here either.
+        let stranger = !has_common_past(&self.safe, &file)
+            || (theirs.is_some() && is_blank(&file) && !is_blank(&self.safe));
+        let another = (file.root_uuid().is_some() && file.root_uuid() != self.safe.root_uuid())
+            || (stranger && !self.began_blank && has_stock_root(&file));
+        if another {
+            return Err(ProblemKind::Unmergeable(ANOTHER_SAFE.to_owned()));
         }
         let file_settings = Settings::of(&file);
         let mut memory = self.safe.duplicate();
@@ -1036,18 +1052,38 @@ impl ExternalChanges {
     }
 }
 
+/// The root groups of the stock databases that the Python application and its
+/// predecessors have copied for every new safe (issue #20).
+const STOCK_ROOTS: [&str; 3] = [
+    "14J2CaBO8I7R8zfVcxq3cw==",
+    "hTBSto7YXsm9GPKkTU67Fg==",
+    "ofHIb71T+4H22hiI6Hd3oA==",
+];
+
+fn has_stock_root(safe: &Safe) -> bool {
+    safe.root_uuid()
+        .is_some_and(|root| STOCK_ROOTS.contains(&root.encode().as_str()))
+}
+
+/// The entries and groups that are or were in the safe, without the root group.
+fn known_ids(safe: &Safe) -> HashSet<Uuid> {
+    safe.groups()
+        .skip(1)
+        .filter_map(|group| group.uuid())
+        .chain(safe.entries().filter_map(|entry| entry.uuid()))
+        .chain(safe.deleted_ids())
+        .collect()
+}
+
+/// Nothing is or was in it.
+fn is_blank(safe: &Safe) -> bool {
+    known_ids(safe).is_empty()
+}
+
 /// Whether some entry or group, now or once, was in both, or one of the two has
 /// never held any. The root groups are not looked at.
 fn has_common_past(one: &Safe, other: &Safe) -> bool {
-    let known = |safe: &Safe| -> HashSet<Uuid> {
-        safe.groups()
-            .skip(1)
-            .filter_map(|group| group.uuid())
-            .chain(safe.entries().filter_map(|entry| entry.uuid()))
-            .chain(safe.deleted_ids())
-            .collect()
-    };
-    let (one, other) = (known(one), known(other));
+    let (one, other) = (known_ids(one), known_ids(other));
     one.is_empty() || other.is_empty() || !one.is_disjoint(&other)
 }
 
@@ -1594,7 +1630,7 @@ impl<S: Storage> Session<S> {
                 if open.is_same_safe(&other) {
                     Ok(open.merge_in(other)?.0)
                 } else {
-                    Err(ProblemKind::Unmergeable("it is another safe".to_owned()))
+                    Err(ProblemKind::Unmergeable(ANOTHER_SAFE.to_owned()))
                 }
             });
         if result.is_ok() {

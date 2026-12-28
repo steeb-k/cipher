@@ -77,7 +77,7 @@ impl RowError {
             Self::Card(CardError::Ambiguous) => {
                 gettext("More than one certificate on the smartcard has this name")
             }
-            Self::Card(_) => gettext("Failed to generate composite key"),
+            Self::Card(err) => crate::causes::card(err),
         }
     }
 }

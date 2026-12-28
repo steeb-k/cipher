@@ -46,60 +46,8 @@
         "/share/pkgconfig"
     ],
     "modules": [
-        {
-            "name": "pcsc-lite",
-            "buildsystem": "meson",
-            "config-opts": [
-                "-Dlibsystemd=false",
-                "-Dlibudev=false",
-                "-Dpolkit=false",
-                "-Dserial=false",
-                "-Dusb=false"
-            ],
-            "cleanup": [
-                "/bin",
-                "/bin/pcsc-spy",
-                "/include",
-                "/lib/libpcscspy*",
-                "/lib/pkg-config",
-                "/sbin",
-                "/sbin/pcscd",
-                "/share/doc",
-                "/share/man"
-            ],
-            "sources": [
-                {
-                    "type": "archive",
-                    "url": "https://pcsclite.apdu.fr/files/pcsc-lite-2.5.1.tar.xz",
-                    "sha256": "bfcfe38a20afc49849c6bf55325e38f449fc4b26d3923fdc32b969ae41a8741b"
-                }
-            ]
-        },
-        {
-            "name": "opensc",
-            "config-opts": [
-                "--disable-doc",
-                "--disable-man",
-                "--with-completiondir=/app/lib/share/bash-completion/completions",
-                "--disable-tests"
-            ],
-            "cleanup": [
-                "/bin",
-                "/share/opensc",
-                "/lib/share/bash-completion/completions"
-            ],
-            "sources": [
-                {
-                    "type": "archive",
-                    "url": "https://github.com/OpenSC/OpenSC/releases/download/0.26.1/opensc-0.26.1.tar.gz",
-                    "sha256": "f16291a031d86e570394762e9f35eaf2fcbc2337a49910f3feae42d54e1688cb"
-                },
-                {
-                    "type": "patch",
-                    "path": "patches/3316.patch"
-                }
-            ]
-        },
+        "rust-module-pcsc-lite.json",
+        "rust-module-opensc.json",
         {
             "name": "cipher",
             "buildsystem": "meson",

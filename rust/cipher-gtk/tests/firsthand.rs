@@ -14,15 +14,17 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use adw::prelude::*;
+use cipher_core::{BackupKind, Credentials};
 use cipher_gtk::config_manager as settings;
 use cipher_gtk::settings_dialog::SettingsDialog;
 use cipher_gtk::unlock_database::BACKUP_DIALOG;
-use cipher_gtk::widgets::database_settings_dialog::BACKUP_ROW;
+use cipher_gtk::unlocked_database::{UnlockedDatabase, KEY_DIALOG, OTHER_SAFE_DIALOG};
+use cipher_gtk::widgets::database_settings_dialog::{BACKUP_ROW, DAILY_BACKUP_ROW};
 use cipher_gtk::widgets::window::{View, Window};
 use cipher_gtk::{safe, tray};
 use common::fakes::Fakes;
 use common::*;
-use gtk::gio;
+use gtk::{gio, glib};
 
 const TESTS: &[Test] = &[
     ("new_defaults", new_defaults),
@@ -51,7 +53,21 @@ const TESTS: &[Test] = &[
         backup_once_per_file,
     ),
     ("backup_and_a_password_change", backup_and_password),
+    ("backup_of_an_earlier_day", backup_of_an_earlier_day),
     ("messages_with_a_way_on", ways_on),
+    ("merge_a_file_with_another_password", other_password_file),
+    ("changed_elsewhere_with_another_password", their_password),
+    ("changes_elsewhere_loaded_again", loaded_again),
+    ("delete_or_move_the_group_one_is_in", leave_the_group),
+    ("paste_into_a_group_that_is_cut", paste_into_cut),
+    ("deleting_for_good_can_still_be_declined", declined_deletion),
+    ("a_message_with_a_button_comes_first", button_comes_first),
+    ("opening_what_is_in_an_entry", opening_with_a_program),
+    ("conflicted_copies", conflicted_copies),
+    ("errors_that_say_why", errors_with_causes),
+    ("errors_about_other_files", errors_of_files),
+    ("another_folder_for_the_new_safe", another_folder),
+    ("newest_recovery_copy_damaged", newest_copy_damaged),
     ("no_tray_closing_quits", no_tray_close),
     ("no_tray_closing_with_changes", no_tray_unsaved),
     ("no_tray_start_minimized", no_tray_minimized),
@@ -235,11 +251,15 @@ fn backup_before_first_save(app: &adw::Application) {
 }
 
 fn backup_row(dialog: &impl IsA<gtk::Widget>) -> adw::ActionRow {
+    row_named(dialog, BACKUP_ROW)
+}
+
+fn row_named(dialog: &impl IsA<gtk::Widget>, name: &str) -> adw::ActionRow {
     let mut found = None;
     wait_until("the backup row", || {
         found = all::<adw::ActionRow>(dialog)
             .into_iter()
-            .find(|row| row.widget_name() == BACKUP_ROW);
+            .find(|row| row.widget_name() == name);
         found.is_some()
     });
     spin(300);
@@ -762,7 +782,7 @@ fn set_title(database: &cipher_gtk::unlocked_database::UnlockedDatabase, from: &
 
 fn backup_of_their_version(app: &adw::Application) {
     let (path, _window, database, _) = with_earlier_backup(app, "theirs");
-    let mut session = open_file(&path, cipher_core::Credentials::password(PASSWORD)).unwrap();
+    let mut session = open_file(&path, Credentials::password(PASSWORD)).unwrap();
     session.edit(|safe| {
         let root = safe.root_uuid().unwrap();
         safe.add_entry(root, "Theirs", "", "").unwrap();
@@ -910,11 +930,88 @@ fn backup_and_password(app: &adw::Application) {
     let said = run(cipher_gtk::backup::save_latest_to(
         &window,
         &database.session(),
+        BackupKind::Recent,
         &copy,
     ));
     assert_eq!(said, "Copy saved");
     assert_eq!(entry_titles(&copy), ["Mail"]);
-    assert!(open_file(&path, cipher_core::Credentials::password("new password")).is_some());
+    assert!(open_file(&path, Credentials::password("new password")).is_some());
+}
+
+/// Gives the recent backup a name of an earlier day, as if it had been taken
+/// then.
+fn age_backup(path: &Path, day: &str) {
+    let recent = backups_of(path)
+        .into_iter()
+        .find(|backup| backup.to_string_lossy().contains(" (backup "))
+        .expect("a backup");
+    let name = recent.file_name().unwrap().to_string_lossy().into_owned();
+    let start = name.find(" (backup ").unwrap() + " (backup ".len();
+    let aged = format!("{}{day}{}", &name[..start], &name[start + day.len()..]);
+    std::fs::rename(&recent, recent.with_file_name(aged)).unwrap();
+}
+
+fn backup_of_an_earlier_day(app: &adw::Application) {
+    let path = named("two-days");
+    let first = std::fs::read(&path).unwrap();
+    let (window, database) = open(app, &path);
+    let shown = settings_of(&window);
+    let daily = row_named(&shown, DAILY_BACKUP_ROW);
+    assert!(!daily.is_visible(), "there is none yet");
+    shown.force_close();
+    spin(200);
+    retitle(&database, "Mail", "One");
+    lock(&window);
+    age_backup(&path, "2020-01-01");
+    let second = std::fs::read(&path).unwrap();
+    let database = unlock(&window, PASSWORD);
+    retitle(&database, "One", "Two");
+    assert_eq!(backups_of(&path).len(), 2);
+
+    let shown = settings_of(&window);
+    let recent = row_named(&shown, BACKUP_ROW);
+    let daily = row_named(&shown, DAILY_BACKUP_ROW);
+    wait_until("both dates", || {
+        recent.title().starts_with("Backup from ") && daily.is_visible()
+    });
+    assert!(daily.title().starts_with("Daily Backup from "));
+    for row in [&recent, &daily] {
+        assert!(row
+            .subtitle()
+            .unwrap()
+            .contains("the password the safe had then"));
+        button(row, "Save a Copy\u{2026}");
+    }
+    for (kind, expected) in [(BackupKind::Recent, &second), (BackupKind::Daily, &first)] {
+        let copy = scratch(&format!("copy of {kind:?}.kdbx"));
+        let said = run(cipher_gtk::backup::save_latest_to(
+            &window,
+            &database.session(),
+            kind,
+            &copy,
+        ));
+        assert_eq!(said, "Copy saved");
+        assert!(std::fs::read(&copy).unwrap() == *expected, "{kind:?}");
+    }
+    shown.force_close();
+    spin(200);
+
+    // For a lost file the newer one is offered, and the older one mentioned.
+    lock(&window);
+    window.destroy();
+    std::fs::remove_file(&path).unwrap();
+    let window = open_window(app);
+    window.start_database_opening_routine(&path);
+    try_password(&window, PASSWORD);
+    let offered: adw::AlertDialog = dialog(&window);
+    assert_eq!(offered.widget_name(), BACKUP_DIALOG);
+    assert!(offered
+        .body()
+        .contains("There is also an older backup from "));
+    assert!(offered.has_response("older") && offered.has_response("copy"));
+    shoot("backup-offer-two");
+    respond(&window, "cancel");
+    window.destroy();
 }
 
 // Ways on
@@ -927,7 +1024,7 @@ fn ways_on(app: &adw::Application) {
         &window,
         "Could not create new Safe: that folder is not there"
     ));
-    button(&window, "_Choose Another");
+    wait_button(&window, "_Choose Another");
 
     let window = open_window(app);
     let junk = scratch("junk.kdbx");
@@ -937,6 +1034,624 @@ fn ways_on(app: &adw::Application) {
     wait_until("the message", || !window.notifications().is_empty());
     spin(300);
     button(&window, "_Open Another");
+}
+
+// Messages that led nowhere
+
+fn key_dialog(window: &Window) -> adw::AlertDialog {
+    wait_until("the password question", || {
+        window
+            .visible_dialog()
+            .is_some_and(|dialog| dialog.widget_name() == KEY_DIALOG)
+    });
+    dialog(window)
+}
+
+fn other_password_file(app: &adw::Application) {
+    settings::set_save_automatically(true);
+    let path = safe_in("other-password", one_entry);
+    let (window, database) = open(app, &path);
+
+    // A copy of the safe whose password was changed.
+    let copy = scratch("other password copy.kdbx");
+    std::fs::copy(&path, &copy).unwrap();
+    let mut session = open_file(&copy, Credentials::password(PASSWORD)).unwrap();
+    session
+        .change_credentials(Credentials::password("newer"), None)
+        .unwrap();
+    session.edit(|safe| {
+        let root = safe.root_uuid().unwrap();
+        safe.add_entry(root, "From the copy", "", "").unwrap();
+    });
+    session.save();
+
+    database.merge_file(copy.clone());
+    let question = key_dialog(&window);
+    let field = all::<adw::PasswordEntryRow>(&question).remove(0);
+    field.set_text("not it");
+    respond(&window, "merge");
+    wait_until("the refusal", || {
+        toasted(&window, "That password or key does not open it")
+    });
+    // What was typed is still there.
+    let question = key_dialog(&window);
+    let field = all::<adw::PasswordEntryRow>(&question).remove(0);
+    assert_eq!(field.text(), "not it");
+    field.set_text("newer");
+    respond(&window, "merge");
+    wait_until("the merge", || {
+        toasted(&window, "Merged a copy of this safe: 1 entry changed")
+    });
+    wait_until("the save", || !database.session().is_dirty());
+    assert_eq!(entry_titles(&path), ["From the copy", "Mail"]);
+
+    // The same file again: nothing is new.
+    database.merge_file(copy);
+    let question = key_dialog(&window);
+    all::<adw::PasswordEntryRow>(&question)[0].set_text("newer");
+    respond(&window, "merge");
+    wait_until("the answer", || {
+        toasted(
+            &window,
+            "That file is a copy of this safe, with nothing new in it",
+        )
+    });
+
+    // Another safe altogether is still asked about.
+    let stranger = scratch("other password stranger.kdbx");
+    make_safe(&stranger, "theirs", |safe, root| {
+        safe.add_entry(root, "Stranger", "", "").unwrap();
+    });
+    database.merge_file(stranger);
+    let question = key_dialog(&window);
+    all::<adw::PasswordEntryRow>(&question)[0].set_text("theirs");
+    respond(&window, "merge");
+    wait_until("the question", || {
+        window
+            .visible_dialog()
+            .is_some_and(|dialog| dialog.widget_name() == OTHER_SAFE_DIALOG)
+    });
+    respond(&window, "merge");
+    wait_until("the merge", || {
+        toasted(&window, "File merged into the safe")
+    });
+    wait_until("the save", || !database.session().is_dirty());
+    assert_eq!(entry_titles(&path), ["From the copy", "Mail", "Stranger"]);
+}
+
+/// Another program gives the file a new password and adds an entry.
+fn change_elsewhere(path: &Path, password: &str) {
+    let mut session = open_file(path, Credentials::password(PASSWORD)).unwrap();
+    session
+        .change_credentials(Credentials::password(password), None)
+        .unwrap();
+    session.edit(|safe| {
+        let root = safe.root_uuid().unwrap();
+        safe.add_entry(root, "Theirs", "", "").unwrap();
+    });
+    session.save();
+}
+
+fn their_password(app: &adw::Application) {
+    settings::set_save_automatically(false);
+    let path = safe_in("their-password", one_entry);
+    let (window, database) = open(app, &path);
+    set_title(&database, "Mail", "Mine");
+    change_elsewhere(&path, "newer");
+    wait_until("the banner", || banner_shown(&database).is_some());
+    activate(&window, "win.db.save");
+    wait_until("the conflict", || {
+        window
+            .visible_dialog()
+            .and_downcast::<adw::AlertDialog>()
+            .is_some_and(|dialog| dialog.has_response("password"))
+    });
+    // Theirs cannot be loaded without it, and the choices come back.
+    respond(&window, "load");
+    wait_until("the refusal", || {
+        toasted(&window, "Their version could not be opened")
+    });
+    wait_until("the choices again", || {
+        window
+            .visible_dialog()
+            .and_downcast::<adw::AlertDialog>()
+            .is_some_and(|dialog| dialog.has_response("password"))
+    });
+    respond(&window, "password");
+    let question = key_dialog(&window);
+    all::<adw::PasswordEntryRow>(&question)[0].set_text("newer");
+    respond(&window, "merge");
+    wait_until("the merge", || {
+        toasted(&window, "Merged with changes made elsewhere")
+    });
+    wait_until("the save", || !database.session().is_dirty());
+    let file = open_file(&path, Credentials::password("newer")).expect("their password");
+    let titles: Vec<String> = file
+        .safe()
+        .unwrap()
+        .entries()
+        .filter_map(|entry| entry.title().map(|title| title.to_string()))
+        .collect();
+    assert!(titles.contains(&"Mine".to_owned()) && titles.contains(&"Theirs".to_owned()));
+}
+
+fn loaded_again(app: &adw::Application) {
+    settings::set_save_automatically(true);
+    let path = safe_in("load-again", one_entry);
+    let (window, database) = open(app, &path);
+    let good = std::fs::read(&path).unwrap();
+    std::fs::write(&path, b"half a file, as a sync client may leave it").unwrap();
+    wait_until("the message", || {
+        toasted(&window, "Could not load changes made to the safe elsewhere")
+    });
+    let mut theirs = good.clone();
+    std::fs::write(&path, &theirs).unwrap();
+    let mut session = open_file(&path, Credentials::password(PASSWORD)).unwrap();
+    session.edit(|safe| {
+        let root = safe.root_uuid().unwrap();
+        safe.add_entry(root, "Theirs", "", "").unwrap();
+    });
+    session.save();
+    theirs.clear();
+    wait_button(&window, "_Try Again").emit_clicked();
+    wait_until("their entry", || has_item(&database, "Theirs"));
+}
+
+fn leave_the_group(app: &adw::Application) {
+    settings::set_save_automatically(true);
+    let path = safe_in("leaving", |safe, root| {
+        let outer = safe.add_group(root, "Outer", None, "").unwrap();
+        let inner = safe.add_group(outer, "Inner", None, "").unwrap();
+        safe.add_entry(inner, "Deep", "", "1").unwrap();
+    });
+    let (window, database) = open(app, &path);
+    let element = |title: &str| {
+        let store = database.panel().store();
+        (0..store.n_items())
+            .filter_map(|i| store.item(i).and_downcast::<cipher_gtk::element::Element>())
+            .find(|element| element.item().title == title)
+            .unwrap_or_else(|| panic!("{title} is not listed"))
+    };
+    let root = database.current_group();
+
+    // Cut a group, go into it, paste: there is nowhere for it to go.
+    database.set_selection_mode(true);
+    element("Outer").set_selected(true);
+    spin(100);
+    button_tip(&database, "Move Selection").emit_clicked();
+    database.browse(item(&database, "Inner").id);
+    button_tip(&database, "Paste Selection").emit_clicked();
+    settle(&database);
+    assert!(toasted(
+        &window,
+        "A group cannot be moved into itself. Open another group and paste there."
+    ));
+    assert_eq!(database.current_group(), root);
+    assert_eq!(item(&database, "Outer").parent, Some(root));
+    database.set_selection_mode(false);
+
+    // Delete the group one is in: up first, then delete.
+    database.set_selection_mode(true);
+    element("Outer").set_selected(true);
+    spin(100);
+    database.browse(item(&database, "Inner").id);
+    button_tip(&database, "Delete Selection").emit_clicked();
+    settle(&database);
+    assert_eq!(database.current_group(), root);
+    let bin = database.snapshot().recycle_bin.expect("a recycle bin");
+    assert_eq!(item(&database, "Outer").parent, Some(bin));
+}
+
+fn select(database: &UnlockedDatabase, title: &str) {
+    let store = database.panel().store();
+    (0..store.n_items())
+        .filter_map(|i| store.item(i).and_downcast::<cipher_gtk::element::Element>())
+        .find(|element| element.item().title == title)
+        .unwrap_or_else(|| panic!("{title} is not listed"))
+        .set_selected(true);
+    spin(100);
+}
+
+/// The other things that were cut with the group stay where they are too, and
+/// all of it can still be pasted elsewhere.
+fn paste_into_cut(app: &adw::Application) {
+    settings::set_save_automatically(true);
+    let path = safe_in("into-cut", |safe, root| {
+        let place = safe.add_group(root, "Place", None, "").unwrap();
+        let outer = safe.add_group(place, "Outer", None, "").unwrap();
+        safe.add_group(outer, "Inner", None, "").unwrap();
+        safe.add_group(root, "Elsewhere", None, "").unwrap();
+        safe.add_entry(root, "Loose", "", "1").unwrap();
+    });
+    let (window, database) = open(app, &path);
+    let root = database.current_group();
+    let id = |title: &str| item(&database, title).id;
+    let parent = |title: &str| item(&database, title).parent;
+    database.set_selection_mode(true);
+    select(&database, "Loose");
+    database.browse(id("Place"));
+    select(&database, "Outer");
+    button_tip(&database, "Move Selection").emit_clicked();
+    database.browse(id("Inner"));
+    button_tip(&database, "Paste Selection").emit_clicked();
+    settle(&database);
+    assert_eq!(database.current_group(), id("Place"));
+    assert_eq!(parent("Outer"), Some(id("Place")));
+    assert_eq!(parent("Loose"), Some(root), "moved where nobody asked");
+    assert!(!toasted(&window, "Move completed"));
+
+    // One of the two is deleted by another device in the meantime.
+    let loose = id("Loose");
+    database.apply(move |safe| safe.delete(loose).map(drop));
+    settle(&database);
+    database.browse(id("Elsewhere"));
+    button_tip(&database, "Paste Selection").emit_clicked();
+    settle(&database);
+    assert_eq!(parent("Outer"), Some(id("Elsewhere")));
+    assert_eq!(parent("Inner"), Some(id("Outer")));
+}
+
+/// Something in the recycle bin and something outside of it: that is asked
+/// about, and until it is answered nothing happens.
+fn declined_deletion(app: &adw::Application) {
+    settings::set_save_automatically(true);
+    let path = safe_in("declined", |safe, root| {
+        let outer = safe.add_group(root, "Outer", None, "").unwrap();
+        safe.add_group(outer, "Inner", None, "").unwrap();
+        let old = safe.add_entry(root, "Old", "", "1").unwrap();
+        safe.trash(old).unwrap();
+    });
+    let (window, database) = open(app, &path);
+    let root = database.current_group();
+    let bin = database.snapshot().recycle_bin.expect("a bin");
+    let inner = item(&database, "Inner").id;
+    let begin = || {
+        database.set_selection_mode(true);
+        select(&database, "Outer");
+        database.browse(bin);
+        select(&database, "Old");
+        database.browse(inner);
+        button_tip(&database, "Delete Selection").emit_clicked();
+        spin(200);
+    };
+    begin();
+    respond(&window, "cancel");
+    assert_eq!(database.current_group(), inner, "still where one was");
+    assert!(has_item(&database, "Old"));
+    database.set_selection_mode(false);
+    database.browse(root);
+    begin();
+    respond(&window, "delete");
+    settle(&database);
+    assert_eq!(database.current_group(), root);
+    assert!(!has_item(&database, "Old"));
+    assert_eq!(item(&database, "Outer").parent, Some(bin));
+    activate(&window, "win.db.undo_delete");
+    settle(&database);
+    assert_eq!(item(&database, "Outer").parent, Some(root));
+    assert_eq!(
+        item(&database, "Inner").parent,
+        Some(item(&database, "Outer").id)
+    );
+}
+
+/// Toasts wait for each other for five seconds each.
+fn button_comes_first(app: &adw::Application) {
+    let window = open_window(app);
+    for text in ["First", "Second", "Third"] {
+        window.send_notification(text);
+    }
+    spin(300);
+    window.notify_with_button("Something to do", "_Do It", |_| {});
+    spin(1000);
+    let shown = |text: &str| {
+        all::<gtk::Label>(&window)
+            .iter()
+            .any(|label| label.label() == text && label.is_mapped())
+    };
+    assert!(shown("Something to do"), "it waits behind the others");
+    // What it pushed aside comes back.
+    wait_until("the first one again", || shown("First") || shown("Second"));
+}
+
+fn conflicted_copies(app: &adw::Application) {
+    settings::set_save_automatically(true);
+    let path = safe_in("conflicted", |safe, root| {
+        for title in ["Edited", "Deleted here", "Deleted there", "Same"] {
+            safe.add_entry(root, title, "", "old").unwrap();
+        }
+        safe.add_group(root, "Group", None, "").unwrap();
+    });
+    let older = std::fs::read(&path).unwrap();
+    // Times in a safe count seconds.
+    spin(1100);
+    let find = |safe: &cipher_core::Safe, title: &str| {
+        let found = safe
+            .entries()
+            .find(|entry| entry.title().is_some_and(|other| other.as_str() == title));
+        found.and_then(|entry| entry.uuid()).unwrap()
+    };
+    let change = |file: &Path, change: &dyn Fn(&mut cipher_core::Safe)| {
+        let mut session = open_file(file, Credentials::password(PASSWORD)).unwrap();
+        session.edit(|safe| change(safe)).unwrap();
+        session.save();
+        assert!(!session.is_dirty());
+    };
+    let copy = path.with_file_name("safe (conflicted copy 2026-12-27 101010).kdbx");
+    std::fs::write(&copy, &older).unwrap();
+    change(&copy, &|safe| {
+        let gone = find(safe, "Deleted there");
+        safe.delete(gone).unwrap();
+        let root = safe.root_uuid().unwrap();
+        safe.add_entry(root, "Added there", "", "").unwrap();
+    });
+    change(&path, &|safe| {
+        let gone = find(safe, "Deleted here");
+        safe.delete(gone).unwrap();
+        let edited = find(safe, "Edited");
+        safe.set_password(edited, "new").unwrap();
+    });
+    let (window, database) = open(app, &path);
+    let password = || {
+        let id = item(&database, "Edited").id;
+        run(database.session().password(id)).unwrap().to_string()
+    };
+    let merge = |file: &Path, message: &str| {
+        database.merge_file(file.to_owned());
+        wait_until(message, || toasted(&window, message));
+        wait_until("the save", || !database.session().is_dirty());
+    };
+
+    // Edits on one side and deletions on the other.
+    merge(&copy, "Merged a copy of this safe: 2 entries changed");
+    let all = ["Added there", "Edited", "Same"];
+    assert_eq!(entry_titles(&path), all);
+    assert_eq!(password(), "new");
+
+    // One from before all of that brings nothing back.
+    let before = std::fs::read(&path).unwrap();
+    let old = path.with_file_name("safe (conflicted copy 2026-12-01 101010).kdbx");
+    std::fs::write(&old, &older).unwrap();
+    merge(
+        &old,
+        "That file is a copy of this safe, with nothing new in it",
+    );
+    assert_eq!(entry_titles(&path), all);
+    assert_eq!(password(), "new");
+    assert!(std::fs::read(&path).unwrap() == before);
+
+    // Only a group is different.
+    let groups = path.with_file_name("safe (conflicted copy 2026-12-28 101010).kdbx");
+    std::fs::write(&groups, &before).unwrap();
+    change(&groups, &|safe| {
+        let root = safe.root_uuid().unwrap();
+        safe.add_group(root, "Another group", None, "").unwrap();
+    });
+    merge(
+        &groups,
+        "Merged a copy of this safe: only groups, older versions or settings changed",
+    );
+    assert!(has_item(&database, "Another group"));
+}
+
+fn errors_with_causes(app: &adw::Application) {
+    settings::set_save_automatically(true);
+    let path = safe_in("causes", one_entry);
+    let (window, database) = open(app, &path);
+    let settings_dialog = settings_of(&window);
+
+    // A file that cannot be written.
+    let directory = path.parent().unwrap();
+    set_mode(directory, 0o500);
+    set_mode(&path, 0o400);
+    for (title, text) in [
+        ("Current Password", PASSWORD),
+        ("New Password", "another"),
+        ("Confirm New Password", "another"),
+    ] {
+        row::<adw::PasswordEntryRow>(&settings_dialog, title).set_text(text);
+    }
+    let apply = button(&settings_dialog, "_Apply Changes");
+    wait_until("the button", || apply.is_sensitive());
+    apply.emit_clicked();
+    wait_until("the offer", || {
+        all::<gtk::Button>(&settings_dialog)
+            .iter()
+            .any(|button| button.label().as_deref() == Some("Save a _Copy…"))
+    });
+    assert!(labels(&settings_dialog)
+        .iter()
+        .any(|label| label.starts_with("Could not apply changes: ")));
+    let typed = row::<adw::PasswordEntryRow>(&settings_dialog, "New Password");
+    assert_eq!(typed.text(), "another");
+    set_mode(directory, 0o700);
+    set_mode(&path, 0o600);
+    settings_dialog.force_close();
+    run(database.session().synchronize(false, true, true));
+    spin(400);
+
+    // A file to merge that is no safe.
+    let junk = scratch("junk to merge.kdbx");
+    std::fs::write(&junk, b"no safe at all, but long enough to be looked at").unwrap();
+    database.merge_file(junk);
+    wait_until("the cause", || {
+        labels(&window)
+            .iter()
+            .chain(window.notifications().iter())
+            .any(|label| label.starts_with("Could not merge the file: "))
+    });
+    wait_button(&window, "_Choose Another");
+}
+
+fn errors_of_files(app: &adw::Application) {
+    settings::set_save_automatically(true);
+    let path = safe_in("file-errors", |safe, root| {
+        let id = safe.add_entry(root, "Mail", "me", "a").unwrap();
+        safe.add_attachment(id, "note.txt", b"text").unwrap();
+    });
+    let (window, database) = open(app, &path);
+    database.save_copy_to(scratch("not/there.kdbx"));
+    let said = |start: &str| {
+        labels(&window)
+            .iter()
+            .chain(window.notifications().iter())
+            .any(|label| label.starts_with(start))
+    };
+    wait_until("the cause", || said("Could not save the copy: "));
+    wait_button(&window, "Save a _Copy…");
+
+    let (window, database) = open(
+        app,
+        &safe_in("attachment-error", |safe, root| {
+            let id = safe.add_entry(root, "Mail", "me", "a").unwrap();
+            safe.add_attachment(id, "note.txt", b"text").unwrap();
+        }),
+    );
+    let page = open_page(&database, item(&database, "Mail").id);
+    page.download(0, gio::File::for_path(scratch("not/there.txt")));
+    wait_until("the cause", || {
+        labels(&window)
+            .iter()
+            .chain(window.notifications().iter())
+            .any(|label| label.starts_with("Could not store attachment: "))
+    });
+}
+
+/// Addresses and attachments go to the program for them, here a script that
+/// writes down what it was given.
+fn opening_with_a_program(app: &adw::Application) {
+    let log = scratch("opened.txt");
+    let script = scratch("open.sh");
+    let text = format!(
+        "#!/bin/sh\nstat -c '%a' \"$1\" >>'{0}' 2>/dev/null\nprintf '%s\\n' \"$1\" >>'{0}'\n",
+        log.display()
+    );
+    std::fs::write(&script, text).unwrap();
+    let programs = glib::user_data_dir().join("applications");
+    std::fs::create_dir_all(&programs).unwrap();
+    let kinds = "x-scheme-handler/https;text/plain;";
+    std::fs::write(
+        programs.join("stub.desktop"),
+        format!(
+            "[Desktop Entry]\nType=Application\nName=Stub\nExec=sh {} %u\nMimeType={kinds}\n",
+            script.display()
+        ),
+    )
+    .unwrap();
+    std::fs::create_dir_all(glib::user_config_dir()).unwrap();
+    std::fs::write(
+        glib::user_config_dir().join("mimeapps.list"),
+        "[Default Applications]\nx-scheme-handler/https=stub.desktop\ntext/plain=stub.desktop\n",
+    )
+    .unwrap();
+    let stub = || {
+        gio::AppInfo::default_for_uri_scheme("https")
+            .and_then(|found| found.id())
+            .is_some_and(|id| id == "stub.desktop")
+    };
+    wait_until("the stub", stub);
+
+    let path = safe_in("opening", |safe, root| {
+        let id = safe.add_entry(root, "Mail", "me", "a").unwrap();
+        safe.set_url(id, "example.org/a?b=c").unwrap();
+        safe.add_attachment(id, "../a note.txt", b"text").unwrap();
+    });
+    let (window, database) = open(app, &path);
+    let page = open_page(&database, item(&database, "Mail").id);
+    let lines = || -> Vec<String> {
+        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        text.lines().map(str::to_owned).collect()
+    };
+    button_tip(&page, "Open Address").emit_clicked();
+    wait_until("the browser", || lines() == ["https://example.org/a?b=c"]);
+
+    let row = all::<adw::ActionRow>(&page)
+        .into_iter()
+        .find(|row| row.title().contains("a note"))
+        .expect("the attachment");
+    let list = row.parent().and_downcast::<gtk::ListBox>().unwrap();
+    list.emit_by_name::<()>("row-activated", &[&row]);
+    respond(&window, "proceed");
+    wait_until("the viewer", || lines().len() == 3);
+    let opened = PathBuf::from(&lines()[2]);
+    assert!(opened.starts_with(glib::user_cache_dir()), "{opened:?}");
+    assert_eq!(lines()[1], "600");
+    assert_eq!(std::fs::read(&opened).unwrap(), b"text");
+    assert!(window.notifications().is_empty());
+}
+
+fn another_folder(app: &adw::Application) {
+    let window = open_window(app);
+    let path = scratch("folder-gone").join("new.kdbx");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    window.create_database_in_window(&path);
+    wait_until("the create page", || window.view() == View::CreateDatabase);
+    let page = window.create_page().unwrap();
+    let fields = all::<adw::PasswordEntryRow>(&page);
+    for field in &fields {
+        field.set_text(PASSWORD);
+    }
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    button(&page, "C_reate").emit_clicked();
+    wait_until("the cause", || {
+        all::<adw::Banner>(&page).iter().any(|banner| {
+            banner.is_revealed()
+                && banner.title().starts_with("Unable to create database: ")
+                && banner.button_label().as_deref() == Some("Choose Another _Folder…")
+        })
+    });
+    assert_eq!(fields[0].text(), PASSWORD, "nothing typed is lost");
+    let other = scratch("folder-there.kdbx");
+    page.create_at(&other);
+    wait_until("the safe", || other.exists());
+}
+
+fn recovery_name(path: &Path, number: u8) -> PathBuf {
+    let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
+    path.with_file_name(format!("{stem} (recovery {number:016x}).kdbx"))
+}
+
+fn newest_copy_damaged(app: &adw::Application) {
+    let path = safe_in("two-copies", one_entry);
+    let older = recovery_name(&path, 1);
+    make_safe(&older, PASSWORD, |safe, root| {
+        safe.add_entry(root, "From the older copy", "", "").unwrap();
+    });
+    let past = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    std::fs::File::options()
+        .write(true)
+        .open(&older)
+        .unwrap()
+        .set_modified(past)
+        .unwrap();
+    std::fs::write(recovery_name(&path, 2), b"this is no safe").unwrap();
+    std::fs::write(&path, b"and neither is this").unwrap();
+    let window = open_window(app);
+    window.start_database_opening_routine(&path);
+    spin(500);
+    try_password(&window, PASSWORD);
+    let question: adw::AlertDialog = dialog(&window);
+    assert!(question.has_response("open"));
+    respond(&window, "open");
+    wait_until("the older copy", || window.view() == View::UnlockedDatabase);
+
+    // None of them opens: the cause.
+    let path = safe_in("no-good-copy", one_entry);
+    std::fs::write(recovery_name(&path, 1), b"this is no safe").unwrap();
+    std::fs::write(&path, b"and neither is this").unwrap();
+    let window = open_window(app);
+    window.start_database_opening_routine(&path);
+    spin(500);
+    try_password(&window, PASSWORD);
+    let question: adw::AlertDialog = dialog(&window);
+    assert!(question.has_response("open"));
+    respond(&window, "open");
+    wait_until("the cause", || {
+        window
+            .notifications()
+            .iter()
+            .any(|sent| sent.starts_with("No recovery copy could be opened: "))
+    });
 }
 
 // Without a tray

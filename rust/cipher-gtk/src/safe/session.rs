@@ -4,6 +4,7 @@
 //! job is sent by the call itself, so dropping the future loses only the
 //! answer, and calls take effect in the order in which they are made.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,12 +14,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use cipher_core::{
     Audit, AuditOptions, Backup, BreachCheck, ChangeError, CreateError, ExitOutcome,
-    ExternalChanges, FileStorage, Kdf, MergeResult, NewSafeOptions, OpenError, OuterCipher,
-    Problem, ProblemKind, Report, Safe, Session, Status, Storage as _, Uuid,
-    Version as KdbxVersion,
+    ExternalChanges, FileStorage, Kdf, NewSafeOptions, OpenError, OuterCipher, Problem,
+    ProblemKind, Report, Safe, Session, Status, Storage as _, Uuid, Version as KdbxVersion,
 };
 use futures_channel::{mpsc as async_mpsc, oneshot};
 use futures_util::StreamExt;
+use gettextrs::gettext;
 use gtk::gio::prelude::*;
 use gtk::glib;
 use gtk::glib::subclass::prelude::*;
@@ -117,6 +118,28 @@ pub struct UnlockInfo {
     pub unmerged: Vec<CopyInfo>,
     /// How many recovery copies no password would help with.
     pub unusable: usize,
+}
+
+/// What merging a file of the user's choosing did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Merged {
+    /// The file was a copy of this safe and not another one.
+    pub is_copy: bool,
+    /// Whether the safe is any different.
+    pub changed: bool,
+    /// How many entries were added, changed, moved or removed.
+    pub entries: usize,
+}
+
+/// What tells whether an entry was touched by a merge.
+fn entry_states(safe: &Safe) -> HashMap<Uuid, (Option<Uuid>, String)> {
+    safe.entries()
+        .filter_map(|entry| {
+            let id = entry.uuid()?;
+            let times = format!("{:?} {:?}", entry.modified(), entry.location_changed());
+            Some((id, (safe.parent_of(id), times)))
+        })
+        .collect()
 }
 
 /// How [`SafeSession::synchronize`] went.
@@ -224,6 +247,27 @@ fn backup_stamp() -> String {
         .and_then(|time| time.format("%Y-%m-%d %H-%M-%S"))
         .map(String::from)
         .unwrap_or_default()
+}
+
+/// The name that stands for that file among the copies that need another
+/// password. Copies of the core's own have longer names.
+const LEGACY_COPY: &str = "legacy";
+
+/// What came of looking for that file.
+enum Legacy {
+    None,
+    Merged,
+    /// It opens with another password only.
+    Locked(CopyInfo),
+}
+
+/// Put a file of the Python application's that was taken in out of the way.
+/// Nothing of that application's is removed.
+fn set_aside(path: &Path) {
+    let aside = path.with_extension(format!("merged-{}.kdbx", now()));
+    if let Err(err) = std::fs::rename(path, &aside) {
+        log::warn!("Could not rename {}: {err}", path.display());
+    }
 }
 
 /// Where the Python application set aside what it could not save at exit.
@@ -864,34 +908,123 @@ impl SafeSession {
     }
 
     /// Merge another copy of the safe in. Another safe altogether is left alone,
-    /// with `Ok(None)`, unless `other_safe` says it is wanted.
+    /// with `Ok(None)`, unless `other_safe` says it is wanted. `key` opens a file
+    /// that the safe's own key does not.
     pub fn merge_file(
         &self,
         path: PathBuf,
         other_safe: bool,
-    ) -> impl Future<Output = Option<Result<Option<MergeResult>, ProblemKind>>> {
+        key: Option<Key>,
+    ) -> impl Future<Output = Option<Result<Option<Merged>, ProblemKind>>> {
         // Counted as an edit, so that quitting waits for it.
         let done = self.send(Pending::Edit, move |worker| {
+            if worker.session.is_locked() {
+                return None;
+            }
             let bytes = match std::fs::read(&path) {
                 Ok(bytes) => bytes,
                 Err(err) => {
                     return Some(Err(ProblemKind::ReadFailed(err.kind(), err.to_string())));
                 }
             };
-            let credentials = worker.credentials_for(&bytes)?;
-            if !other_safe {
-                match worker.session.is_copy_of_this(&bytes, &credentials)? {
-                    Ok(true) => {}
-                    Ok(false) => return Some(Ok(None)),
-                    Err(problem) => return Some(Err(problem)),
-                }
+            let credentials = match &key {
+                None => worker.credentials_for(&bytes),
+                Some(key) => worker.credentials_of(key, &bytes),
+            };
+            let Some(credentials) = credentials else {
+                let err = gettext("The YubiKey did not answer");
+                return Some(Err(ProblemKind::Unsaveable(err)));
+            };
+            let is_copy = match worker.session.is_copy_of_this(&bytes, &credentials)? {
+                Ok(is_copy) => is_copy,
+                Err(problem) => return Some(Err(problem)),
+            };
+            if !is_copy && !other_safe {
+                return Some(Ok(None));
             }
-            let result =
-                worker.without_draft(|worker| worker.session.merge_from(&bytes, &credentials));
+            let (result, entries) = worker.without_draft(|worker| {
+                let before = worker.session.safe().map(entry_states).unwrap_or_default();
+                let result = worker.session.merge_from(&bytes, &credentials);
+                let after = worker.session.safe().map(entry_states).unwrap_or_default();
+                let changed = after
+                    .iter()
+                    .filter(|(id, state)| before.get(id) != Some(state))
+                    .count();
+                let gone = before.keys().filter(|id| !after.contains_key(id)).count();
+                (result, changed + gone)
+            });
             worker.changed = true;
             worker.external = true;
             worker.replaced = None;
-            result.map(|result| result.map(Some))
+            result.map(|result| {
+                result.map(|result| {
+                    Some(Merged {
+                        is_copy,
+                        changed: result.changed,
+                        entries,
+                    })
+                })
+            })
+        });
+        async move { done.await.flatten() }
+    }
+
+    /// The safe's file was given another password or key elsewhere: open it
+    /// with `key`, merge both, and use `key` from now on.
+    pub fn reopen_with_key(
+        &self,
+        key: Key,
+    ) -> impl Future<Output = Option<Result<(), ProblemKind>>> {
+        let done = self.send(Pending::Edit, move |worker| {
+            if worker.session.is_locked() {
+                return None;
+            }
+            let seed = match key.token {
+                None => Vec::new(),
+                Some(_) => match worker.session.file_kdf_seed() {
+                    Ok(seed) => seed,
+                    Err(err) => return Some(Err(ProblemKind::Unreadable(err))),
+                },
+            };
+            let mut key = key;
+            let mut result = None;
+            for attempt in 0..2 {
+                // With an empty field, a key file can also be all there is.
+                if attempt == 1 {
+                    if !(key.has_parts() && key.password_text().is_empty()) {
+                        break;
+                    }
+                    key.password = None;
+                }
+                let credentials = match key.credentials(&seed) {
+                    Ok(credentials) => credentials,
+                    Err(err) => {
+                        return Some(Err(ProblemKind::Unsaveable(crate::causes::token(&err))));
+                    }
+                };
+                result =
+                    Some(worker.without_draft(|worker| worker.session.reopen_with(credentials)));
+                if !matches!(result, Some(Err(OpenError::WrongCredentials))) {
+                    break;
+                }
+            }
+            Some(match result? {
+                Err(err) => Err(ProblemKind::Unreadable(err)),
+                Ok(report) => {
+                    worker.note(&report);
+                    worker.changed = true;
+                    worker.external = true;
+                    worker.replaced = None;
+                    match report.status {
+                        Status::Failed(problem) => Err(problem.kind),
+                        _ => {
+                            worker.key = Some(key);
+                            worker.remembered = None;
+                            Ok(())
+                        }
+                    }
+                }
+            })
         });
         async move { done.await.flatten() }
     }
@@ -921,17 +1054,17 @@ impl SafeSession {
         })
     }
 
-    /// The backup taken of the safe's file, if there is one. Can be asked for
-    /// while locked.
-    pub fn backup(&self) -> impl Future<Output = Option<Option<Backup>>> {
+    /// The backups taken of the safe's file: the recent one and then the daily
+    /// one, each if it is there. Can be asked for while locked.
+    pub fn backups(&self) -> impl Future<Output = Option<Vec<Backup>>> {
         self.send(Pending::Other, |worker| {
             worker
                 .session
                 .storage()
-                .latest_backup(&backup_dir())
+                .backups(&backup_dir())
                 .unwrap_or_else(|err| {
                     log::warn!("Could not look for a backup: {err}");
-                    None
+                    Vec::new()
                 })
         })
     }
@@ -1091,6 +1224,41 @@ impl Worker {
         copies
     }
 
+    /// The same for a copy that may be the Python application's.
+    fn seed_of(&self, key: &Key, name: &str) -> Result<Vec<u8>, OpenError> {
+        if name != LEGACY_COPY {
+            return self.seed_of_copy(key, name);
+        }
+        if key.token.is_none() {
+            return Ok(Vec::new());
+        }
+        let bytes = std::fs::read(legacy_recovery_path(&self.path))?;
+        Ok(cipher_core::kdf_seed(&bytes)?)
+    }
+
+    /// What `key` gives for the safe in `contents`, or `None` if its YubiKey
+    /// does not answer.
+    fn credentials_of(&self, key: &Key, contents: &[u8]) -> Option<cipher_core::Credentials> {
+        let seed = match key.token {
+            None => Vec::new(),
+            Some(_) => cipher_core::kdf_seed(contents).ok()?,
+        };
+        let mut key = key.clone();
+        let credentials = key.credentials(&seed).ok()?;
+        // With an empty field, a key file can also be all there is.
+        if key.has_parts()
+            && key.password_text().is_empty()
+            && matches!(
+                Safe::open(contents, credentials.clone()),
+                Err(cipher_core::Error::WrongKey)
+            )
+        {
+            key.password = None;
+            return key.credentials(&seed).ok();
+        }
+        Some(credentials)
+    }
+
     /// The KDF seed to ask a YubiKey about, if the key has one.
     fn seed_of_copy(&self, key: &Key, name: &str) -> Result<Vec<u8>, OpenError> {
         if key.token.is_none() {
@@ -1135,10 +1303,15 @@ impl Worker {
         }
         let mut recovered = !unlocked.recovered.is_empty();
         let unmerged = self.take_up_copies(unlocked.unmerged, &seed, &mut recovered);
-        recovered |= self.merge_legacy_recovery();
+        let mut unmerged = self.copy_infos(unmerged);
+        match self.merge_legacy_recovery() {
+            Legacy::None => {}
+            Legacy::Merged => recovered = true,
+            Legacy::Locked(copy) => unmerged.push(copy),
+        }
         Ok(UnlockInfo {
             recovered,
-            unmerged: self.copy_infos(unmerged),
+            unmerged,
             unusable: unlocked.unusable.len(),
         })
     }
@@ -1242,7 +1415,7 @@ impl Worker {
         let mut result = None;
         for key in [with_parts, password_only] {
             let credentials = match self
-                .seed_of_copy(&key, name)
+                .seed_of(&key, name)
                 .map_err(ProblemKind::Unreadable)
                 .and_then(|seed| {
                     key.credentials(&seed)
@@ -1251,8 +1424,19 @@ impl Worker {
                 Ok(credentials) => credentials,
                 Err(err) => return Some(Err(err)),
             };
-            let merged = self.without_draft(|worker| worker.session.merge_copy(name, &credentials));
-            result = merged.map(|merged| merged.map(drop));
+            result = if name == LEGACY_COPY {
+                let path = legacy_recovery_path(&self.path);
+                Some(match std::fs::read(&path) {
+                    Ok(bytes) => {
+                        self.without_draft(|worker| worker.merge_legacy(&path, &bytes, credentials))
+                    }
+                    Err(err) => Err(ProblemKind::ReadFailed(err.kind(), err.to_string())),
+                })
+            } else {
+                let merged =
+                    self.without_draft(|worker| worker.session.merge_copy(name, &credentials));
+                merged.map(|merged| merged.map(drop))
+            };
             if !matches!(
                 result,
                 Some(Err(ProblemKind::Unreadable(OpenError::WrongCredentials)))
@@ -1334,6 +1518,7 @@ impl Worker {
             }
         }
         let report = self.session.overwrite();
+        self.session.storage().rearm_backup();
         self.note(&report);
         report.status
     }
@@ -1435,32 +1620,59 @@ impl Worker {
     }
 
     /// Takes in what the Python application could not save last time.
-    fn merge_legacy_recovery(&mut self) -> bool {
+    fn merge_legacy_recovery(&mut self) -> Legacy {
         let path = legacy_recovery_path(&self.path);
         let Ok(bytes) = std::fs::read(&path) else {
-            return false;
+            return Legacy::None;
         };
         let Some(credentials) = self.credentials_for(&bytes) else {
-            return false;
+            return Legacy::None;
         };
+        match self.merge_legacy(&path, &bytes, credentials) {
+            Ok(()) => Legacy::Merged,
+            Err(ProblemKind::Unreadable(OpenError::WrongCredentials)) => Legacy::Locked(CopyInfo {
+                name: LEGACY_COPY.to_owned(),
+                written: std::fs::metadata(&path)
+                    .and_then(|found| found.modified())
+                    .ok(),
+            }),
+            // Left where it is.
+            Err(err) => {
+                log::warn!("{} is not merged: {err}", path.display());
+                Legacy::None
+            }
+        }
+    }
+
+    /// Merge the Python application's recovery file, `bytes`, and put it aside
+    /// once a save holds what was in it.
+    fn merge_legacy(
+        &mut self,
+        path: &Path,
+        bytes: &[u8],
+        credentials: cipher_core::Credentials,
+    ) -> Result<(), ProblemKind> {
+        let other = Safe::open(bytes, credentials.clone())
+            .map_err(|err| ProblemKind::Unreadable(err.into()))?;
         // It goes by the path, where another safe may have been then.
         let root = self.session.safe().and_then(Safe::root_uuid);
-        if !Safe::open(&bytes, credentials.clone()).is_ok_and(|other| other.root_uuid() == root) {
-            log::warn!("{} is not merged: not this safe's", path.display());
-            return false;
+        if other.root_uuid() != root {
+            return Err(ProblemKind::Unmergeable(
+                cipher_core::ANOTHER_SAFE.to_owned(),
+            ));
         }
-        match self.session.merge_from(&bytes, &credentials) {
+        drop(other);
+        match self.session.merge_from(bytes, &credentials) {
             Some(Ok(_)) => {}
-            // Left where it is, to be tried again at the next unlock.
-            _ => return false,
+            Some(Err(problem)) => return Err(problem),
+            None => return Err(ProblemKind::Unmergeable("the safe is locked".to_owned())),
         }
         let report = self.session.save();
         self.note(&report);
+        // Otherwise it stays, to be tried again at the next unlock.
         if !matches!(report.status, Status::Failed(_) | Status::Locked) {
-            if let Err(err) = std::fs::remove_file(&path) {
-                log::warn!("Could not remove {}: {err}", path.display());
-            }
+            set_aside(path);
         }
-        true
+        Ok(())
     }
 }

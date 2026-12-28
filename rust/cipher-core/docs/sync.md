@@ -183,7 +183,8 @@ when nothing is dirty.
   cannot is kept as a "replaced" copy first.
 - `reopen_with`: the other device changed the password; use the new one and keep
   both sides' changes. After `SeedChanged`, with the response to
-  `file_kdf_seed()`; the password is probably the same.
+  `file_kdf_seed()`; the password is probably the same, but the application lets
+  the user enter another one as well.
 - `discard_local_changes`: take the file, keeping memory as a "replaced" copy.
   If that copy cannot be written, nothing is discarded.
 - `export`: the safe as bytes, to save a copy elsewhere.
@@ -191,7 +192,15 @@ when nothing is dirty.
   `is_copy_of_this` says beforehand whether it is one: the root group is the
   same and, since the safes that the Python application makes all share one
   (issue #20), so is some entry, group or deletion, or one side has none.
-  Recovery copies and changes to the file itself go by the root group alone.
+  Recovery copies go by the root group alone.
+
+A changed file is another safe, and is refused with `Unmergeable`, if its root
+group is another one. If the root group is one of the three that the Python
+application and its predecessors gave every new safe, something else must be in
+both safes too. Exempt from that is a safe that was empty when it was opened,
+since two devices may each have added the first entries. With `reopen_with`, a
+file that has nothing in it is refused as well unless the safe is empty too.
+Otherwise the safe would be mixed with another one and saved with its password.
 
 ## When a changed file is written back
 
@@ -233,6 +242,15 @@ merging the copy is the way to get at what only it has.
 The application neither looks for such copies nor removes them. In a Flatpak it
 cannot see them, because the document portal shows it the one file.
 
+What a user does with one: unlock the safe, choose "Merge from File…" in the main
+menu and pick the conflicted copy. Cipher says that it is a copy of this safe, adds what
+only the copy has, and tells how many entries changed (none, if it had nothing
+new). Look that what you expect is there, then delete the conflicted copy.
+
+That choice never replaces the safe with the copy. A copy that does not open with
+the safe's password, because it was changed on one side, is asked for its own,
+and so is a safe whose file was given another password while it was open.
+
 ## Recovery copies at unlock
 
 Every recovery copy of the file is opened with the credentials and, if its root
@@ -252,40 +270,68 @@ device. Until then what is changed goes into the recovery copy that was opened,
 unless another session has written to it meanwhile: a copy is only ever replaced
 by the session that knows what is in it.
 
-## The backup before the first save
+## The backups before saves
 
-`FileStorage::arm_backup` has the next `replace` keep what it replaces: the
-exact bytes on disk, not a new encryption of them. The application arms it after
-each unlock of the safe's own file, so there is one backup per unlock, of the
-file as it was before anything was saved: by the automatic save, a manual one,
-the browser, locking or quitting. It takes the place of the backup of an earlier
-unlock. An unlock that saves nothing leaves that one.
+`FileStorage::arm_backup` has `replace` keep what it replaces: the exact bytes on
+disk, not a new encryption of them. The application arms it after each unlock of
+the safe's own file. A backup is then taken by the first save after that, and by
+the first save of each later local day while the safe stays unlocked: by the
+automatic save, a manual one, the browser, locking or quitting.
 
-- It is in `<directory>/<name>-<8 hex digits of the path's hash>/`, the path
-  with its links followed, so that every spelling of it finds the same one. It is
-  named
-  `<name> (backup <local time>).kdbx`, mode 0600 in directories of mode 0700.
-  The application's directory is `backups` in its data directory, beside the
-  recovery copies of a Flatpak.
-- The new one is written whole and synced before the file is replaced, and the
-  old one is removed after that. A process that is killed in between leaves both;
-  the newest counts, and the next backup removes the rest.
-- A save that fails and is tried again does not write it again, and the old one
-  stays until a save succeeds. A file that is the same as the newest backup is
-  not kept twice.
+There are at most two per safe:
+
+| Backup | File name | Is |
+| --- | --- | --- |
+| Recent | `<name> (backup <local time>).kdbx` | The one taken last |
+| Daily | `<name> (daily backup).kdbx` | The last one taken on an earlier day than that |
+
+When a new recent backup takes the place of one from an earlier day, that one is
+renamed to be the daily backup, in the place of the daily one there was. When it
+takes the place of one of the same day, that one is removed. The daily backup is
+so the file as it was before the last unlock-and-save of an earlier day, or
+before the first save of that day if there was only one. It is not the state at
+the very start of that day where the safe was unlocked and saved several times:
+that would take a third file.
+
+- Both are in `<directory>/<name>-<8 hex digits of the path's hash>/`, the path
+  with its links followed, so that every spelling of it finds the same ones, mode
+  0600 in directories of mode 0700. The application's directory is `backups` in
+  its data directory, beside the recovery copies of a Flatpak. The single backup
+  that earlier builds made has the recent one's name and is taken up as that.
+- The new one is written whole and synced before the file is replaced. The
+  others are renamed or removed only after the file was replaced. The daily
+  backup has one name, so renaming onto it replaces it in one step: there is
+  never a moment without one, or with two. A process that is killed in between
+  can leave a second recent one; the newest counts, and the next backup settles
+  the rest.
+- The day is the local date in the name, as it was when the backup was taken.
+  Another time zone or the end of summer time changes nothing that was taken. A
+  clock that was set back makes nothing due until the next unlock or a later
+  day; a recent backup dated in the future becomes the daily one only if there
+  is none, and otherwise gives way to the new recent one like one of the same
+  day.
+- A save that fails and is tried again does not write it again, and the others
+  stay until a save succeeds. A file that is the same as a recent backup that is
+  there is not kept twice, whatever the times say, and one that is the same as
+  the new one does not become the daily backup. A second backup within one second
+  gets a number after the time, so that it does not overwrite the first before
+  the file was replaced.
 - If it cannot be taken, the save goes ahead, and `take_backup_failure` says so
-  once. No later save takes it: the file is not what it was anymore.
+  once. No later save of that day takes it: the file is not what it was anymore.
 - A `replace` that does not happen (`Changed`, `Io`) leaves it due.
 - Only the version that was expected is kept: after a merge that is the other
-  device's. A new safe, or a file that was gone, has nothing to keep, and then no
-  later save takes one either.
+  device's. A new safe, or a file that was gone, has nothing to keep, and no
+  later save of that day takes one either.
 - `save` only replaces a file that opened as this safe. `overwrite` also replaces
   one that did not, and that one, which is set aside as a "replaced" copy, must
-  not push out the backup of a good one: the application calls `disarm_backup`
-  before such an `overwrite`.
-- `latest_backup` finds it, also while the safe is locked, missing or damaged.
-- It opens with the password the safe had then. Nothing reads it back by itself,
-  and the application only hands out copies of it.
+  not push out a backup of a good one: the application calls `disarm_backup`
+  before such an `overwrite`, and `rearm_backup` after it, in case nothing was
+  replaced.
+- `backups` lists them, the recent one first, also while the safe is locked,
+  missing or damaged.
+- Each opens with the password the safe had when it was taken; a password change
+  is a save like any other. Nothing reads them back by itself, and the
+  application only hands out copies.
 
 ## Ending and locking
 

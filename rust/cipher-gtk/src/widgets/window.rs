@@ -311,11 +311,16 @@ impl Window {
 
     /// The same, handing back the toast, to take it down again.
     pub fn show_notification(&self, notification: &str) -> adw::Toast {
+        let toast = self.new_toast(notification);
+        self.imp().toast_overlay.add_toast(toast.clone());
+        toast
+    }
+
+    fn new_toast(&self, notification: &str) -> adw::Toast {
         self.record_notification(notification);
         let toast = adw::Toast::new(notification);
         // Paths and error messages are not markup.
         toast.set_use_markup(false);
-        self.imp().toast_overlay.add_toast(toast.clone());
         toast
     }
 
@@ -372,7 +377,10 @@ impl Window {
         label: &str,
         clicked: impl Fn(&Window) + 'static,
     ) {
-        let toast = self.show_notification(message);
+        let toast = self.new_toast(message);
+        // Not to wait behind others: the button is wanted now. The overlay looks
+        // at this only when it is given the toast.
+        toast.set_priority(adw::ToastPriority::High);
         toast.set_button_label(Some(label));
         let weak = self.downgrade();
         toast.connect_button_clicked(move |_| {
@@ -380,6 +388,7 @@ impl Window {
                 clicked(&window);
             }
         });
+        self.imp().toast_overlay.add_toast(toast);
     }
 
     /// The chooser gave something that is no file of this system.

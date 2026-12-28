@@ -38,7 +38,8 @@ it in your session therefore reads and writes your real settings under
 
 `cargo test` never touches the real desktop: `tests/shell.rs`,
 `tests/safes.rs`, `tests/losses.rs`, `tests/providers.rs`, `tests/browser.rs`,
-`tests/desktop.rs`, `tests/network.rs` and `tests/firsthand.rs` re-run themselves under `tests/headless.sh`, a private sway
+`tests/desktop.rs`, `tests/network.rs`, `tests/firsthand.rs`, `tests/rekeyed.rs`
+and `tests/takeover.rs` re-run themselves under `tests/headless.sh`, a private sway
 and D-Bus session with a scratch home and in-memory settings. Its directory is
 made under `TMPDIR`, which has to be short: the browser socket is in it, and the
 path of a Unix socket cannot be longer than 107 bytes. The same script runs
@@ -53,6 +54,9 @@ conflicts, unwritable files and quitting. It takes a name filter. With
 `CIPHER_SHOTS=DIR` it saves pictures of the main pages (needs `grim`), and with
 `CIPHER_KEEP=DIR` some of the files it wrote, to check with another KeePass
 implementation.
+
+`tests/rekeyed.rs` is about a safe whose file gets another password or key, or is
+replaced by another safe, while it is open.
 
 `tests/providers.rs` covers recovery copies at unlock and the hardware keys.
 The YubiKey is the simulated one of `src/provider/sim.rs`; the smart card is the
@@ -112,12 +116,15 @@ build installs the icon with the hazard strip,
 D-Bus service file, as in Python. The browser manifests are written by the
 application, not installed, and a development build writes none.
 
-### Flatpak (development only)
+### Flatpak
 
-`../../flatpak/io.github.steeb_k.Cipher.Devel.rust.json` builds
-`io.github.steeb_k.Cipher.Devel`. That is also the ID of the Python development
-manifest, so installing one replaces the other. There is no release manifest for
-the Rust application yet.
+| Manifest in `../../flatpak` | Builds |
+| --- | --- |
+| `io.github.steeb_k.Cipher.Devel.rust.json` | `io.github.steeb_k.Cipher.Devel`, a development build. That is also the ID of the Python development manifest, so installing one replaces the other. |
+| `io.github.steeb_k.Cipher.rust.json` | `io.github.steeb_k.Cipher`, a release build with the plain icon. That is the ID of the released Python application: it takes over its settings and data. It replaces that application if both are installed for the user (`--user`) or both for the system, and from the same branch. A system-wide one stays beside one installed with `--user`, which `flatpak run` prefers; uninstalling the latter brings back the former. |
+
+Both include `rust-module-pcsc-lite.json` and `rust-module-opensc.json`. Nothing
+publishes the release manifest; CI only builds it.
 
 ```sh
 flatpak install flathub org.gnome.Sdk//50 org.gnome.Platform//50 \
@@ -147,9 +154,16 @@ recovery copies are kept in the application's data directory
 (`~/.var/app/ID/data/secrets/copies`), since the document portal gives access to
 the safe's file only.
 
-A release manifest would also need the Python release manifest's seven
+The release manifest has in addition the Python release manifest's seven
 `--filesystem=...NativeMessagingHosts:create` entries, for registering with
-browsers. A development build never registers, so this one does not ask for them.
+browsers, and nothing else; a unit test in `src/browser/native_host.rs` holds it
+to that. A development build never registers, so its manifest does not ask for
+them.
+
+What a release build writes there is what the Python application writes, byte
+for byte (`tests/browser.rs` runs both): the manifest names a script beside it,
+which runs `flatpak run --command=cipher-proxy io.github.steeb_k.Cipher`, and
+`cipher-proxy` finds the socket in `$XDG_RUNTIME_DIR/app/io.github.steeb_k.Cipher`.
 
 ## What is ported
 
@@ -307,7 +321,7 @@ the local network.
 
 ## Not ported
 
-Passkeys, and release packaging (see "Packaging"). The Python application has no import or export beyond
+Passkeys, and publishing a release (see "Packaging"). The Python application has no import or export beyond
 "Save a Copy" and "Merge from File", which are ported.
 
 ## Differences from Python
@@ -340,8 +354,9 @@ Deliberate, where Python is wrong:
 - A browser integration that could not take the socket is not shown as on.
 - "Save Automatically", "Run in the Background" and "Browser Integration" are on
   by default (the schema is shared, so in Python too).
-- The first save after unlocking keeps a backup of the file as it was; Safe
-  Settings offers a copy of it, and so does the unlock page if the file is
+- The first save after unlocking, and of each day, keeps a backup of the file as
+  it was, and the last one of an earlier day is kept as a daily backup. Safe
+  Settings offers a copy of each, and so does the unlock page if the file is
   missing or damaged and nothing else was set aside.
 - A window is only hidden while a tray host is there to bring it back with.
   Without one, closing quits, and the settings say so. Starting minimized waits
@@ -354,7 +369,19 @@ Deliberate, where Python is wrong:
   A new window does not reopen a safe that another one has. If two windows
   unlock one safe at the same time, the second one gives way. Hard links count as
   one file until a save, which gives the saved name a file of its own.
-- Errors that have an obvious next step have a button for it.
+- Errors that have an obvious next step have a button for it, and say what went
+  wrong where it is known.
+- A file to merge that the safe's password does not open is asked for its own
+  password and key, and so is a safe that was given another password elsewhere
+  while it was open.
+- Merging a copy of the open safe says that it is one and how many entries
+  changed.
+- Deleting or moving the group that is shown, or one above it, goes up first.
+  Python refuses with "Operation aborted". Pasting inside a group that was cut
+  goes up too, moves nothing and keeps everything cut.
+- A recent file without a path is left out of the menu.
+- A recovery file of the Python application that was merged is renamed, not
+  deleted. One under an earlier password is offered at unlock.
 - Merging a file that is another safe asks first. Safes that the Python
   application made share one root group, so two of those are told apart by having
   nothing in common.
