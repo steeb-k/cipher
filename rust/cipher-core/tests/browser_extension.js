@@ -13,6 +13,7 @@ const assert = require('assert');
 const extension = process.argv[2];
 // Against the running application the clock is the real one.
 const live = process.argv[3] === 'live';
+const life = process.argv[3] === 'life';
 const errors = [];
 const storage = {};
 const context = vm.createContext({
@@ -26,7 +27,8 @@ const context = vm.createContext({
             get: async (defaults) => ({ ...defaults, ...storage }),
             set: async (values) => Object.assign(storage, values),
         } },
-        runtime: { lastError: null },
+        // As Firefox has it; an extension that does not ask sends nothing.
+        runtime: { lastError: null, getBrowserInfo: async () => ({ name: 'Firefox' }) },
         tabs: { query: async () => [], sendMessage: async () => {} },
         i18n: { getMessage: (key) => key },
     },
@@ -64,7 +66,19 @@ vm.runInContext(`
     keepass.isConnected = true;
 `, context);
 
+// In "life" mode the test does something to the application when it is told to,
+// and says when it has: `{"step": NAME}` in both directions.
+let stepDone;
+const step = (name) => new Promise((resolve) => {
+    stepDone = resolve;
+    process.stdout.write(JSON.stringify({ step: name }) + '\n');
+});
+
 readline.createInterface({ input: process.stdin }).on('line', (line) => {
+    if (line.startsWith('{"step"')) {
+        stepDone();
+        return;
+    }
     context.reply = line;
     vm.runInContext('keepassClient.onNativeMessage(JSON.parse(reply))', context);
 });
@@ -101,7 +115,9 @@ async function main() {
     } else {
         assert.strictEqual(totp, '996554');
     }
-    assert.strictEqual((await run('return await keepass.generatePassword(tab)')).length, 16);
+    const generated = (await run('return await keepass.generatePassword(tab)')).length;
+    // The running application goes by the user's settings.
+    assert(live ? generated >= 8 : generated === 16, `${generated} characters`);
 
     assert.strictEqual(
         await run('return await keepass.updateCredentials(tab, [ uuid, "alice", "changed", url ])'),
@@ -138,7 +154,80 @@ async function main() {
     process.exit(0);
 }
 
-main().catch((error) => {
+// A pairing over time: locked, renamed, the browser started again, a second
+// safe, and access taken away.
+async function longLife() {
+    context.tab = { id: 1 };
+    const url = context.url = 'https://example.com/login';
+    const connect = 'if (!await keepass.changePublicKeys(tab)) throw new Error("keys");';
+    const associate = () => run('return await keepass.associate(tab)');
+    const associated = await run('return AssociatedAction.NEW_ASSOCIATION');
+    const test = () => run('return await keepass.testAssociation(tab)');
+    const passwords = async () => plain(await run('return await keepass.retrieveCredentials(tab, [ url, url ])'))
+        .map((entry) => entry.password).sort();
+    const ring = async () => plain(await run('return keepass.keyRing'));
+
+    await run(`keepass.generateNewKeyPair(); ${connect}`);
+    assert.strictEqual(await associate(), associated);
+    assert.deepStrictEqual(await passwords(), ['secret']);
+    const [ first ] = Object.keys(await ring());
+
+    await step('lock');
+    assert.deepStrictEqual(await passwords(), []);
+    assert.strictEqual(await run('return keepass.isDatabaseClosed'), true);
+    await step('unlock');
+    assert.strictEqual(await test(), true);
+    assert.deepStrictEqual(await passwords(), ['secret']);
+
+    await step('rename');
+    assert.strictEqual(await test(), true);
+    assert.deepStrictEqual(await passwords(), ['secret']);
+
+    // The browser is started again: all that is left is what it stored.
+    context.stored = JSON.parse(JSON.stringify(storage.keyRing));
+    await run(`keepass.associated = { value: false, hash: null }; keepass.databaseHash = '';
+        keepass.keyRing = stored; keepass.generateNewKeyPair(); ${connect}`);
+    assert.strictEqual(await test(), true);
+    assert.deepStrictEqual(await passwords(), ['secret']);
+    assert.strictEqual(
+        await run('return await keepass.addCredentials(tab, [ "bob", "saved", url ])'), 'created');
+    assert.deepStrictEqual(await passwords(), ['saved', 'secret']);
+
+    await step('second safe');
+    assert.strictEqual(await test(), false);
+    assert.deepStrictEqual(await passwords(), []);
+    assert.strictEqual(await associate(), associated);
+    assert.deepStrictEqual(await passwords(), ['of the second']);
+    let keys = await ring();
+    assert.strictEqual(Object.keys(keys).length, 2);
+    assert.notStrictEqual(...Object.values(keys).map((key) => key.key));
+    await step('first safe');
+    assert.strictEqual(await test(), true);
+    assert.deepStrictEqual(await passwords(), ['saved', 'secret']);
+
+    // Taken away in the application: said so, nothing given, and a new
+    // question on request.
+    await step('revoke');
+    errors.length = 0;
+    assert.strictEqual(await test(), false);
+    assert(errors.length > 0, 'nothing was said');
+    assert.deepStrictEqual(await passwords(), []);
+    const before = (await ring())[first];
+    if (!fs.readFileSync(path.join(extension, 'background/keepass.js'), 'utf8').includes('browserName')) {
+        // Up to 0.9.12 only a restart of the browser gets it to ask again.
+        await run('keepass.associated = { value: false, hash: null }');
+    }
+    assert.strictEqual(await associate(), associated);
+    assert.deepStrictEqual(await passwords(), ['saved', 'secret']);
+    keys = await ring();
+    assert.notStrictEqual(keys[first].key, before?.key);
+    assert.strictEqual(Object.keys(keys).length, 2);
+
+    process.stdout.write(JSON.stringify({ done: true }) + '\n');
+    process.exit(0);
+}
+
+(life ? longLife : main)().catch((error) => {
     process.stderr.write(`${error.stack ?? error}\n${errors.join('\n')}\n`);
     process.exit(1);
 });

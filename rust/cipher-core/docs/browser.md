@@ -71,7 +71,8 @@ repeated on the connection it was sealed for, by the client that sealed it.
 ## Pairings
 
 In `Meta/CustomData`, key `Cipher_Browser_<name>`, value the browser's base64
-identification key. The database hash is the SHA-256 of the root group's UUID
+identification key. The name is what the browser stores and shows back in
+`test-associate` and `get-logins`, so it never changes once made. The database hash is the SHA-256 of the root group's UUID
 in lowercase hex. Both are as Python has them, so existing pairings keep
 working. `Safe::browser_pairings`, `add_browser_pairing` and
 `revoke_browser_pairing` list, add and revoke.
@@ -84,15 +85,47 @@ unsaved changes and an older copy open, it writes the pairing back into the
 file. A session here that still knows of the revocation puts that right with the
 next merge; otherwise the pairing has to be revoked again.
 
-If two devices that are not in touch each pair a browser under one name, the
-pairing made later stays. The other browser is told that its association failed
-and has to be paired again, which then gives it a name with ` (2)`. Keeping both
-would also bring back a revoked pairing whose name was given to another browser.
+Nobody types a name. The application gives one to show, such as `Firefox on
+my-laptop, 2026-12-29`, and `add_generated_browser_pairing` adds ` (2)` if a
+pairing is already shown that way, then U+2063 (an invisible separator), ` #`
+and the first six hex digits of the SHA-256 of the browser's key:
+
+```text
+Firefox on my-laptop, 2026-12-29<U+2063> #1a2b3c
+```
+
+The last part is not shown (`shown_pairing_name`, `Pairing::shown_name`; Cipher
+Bridge 0.9.13 leaves it out too, older versions show it). It keeps apart two
+devices that are not in touch and would make the same name, also where both
+computers are called `localhost`, so both pairings survive a merge.
+
+The browser's name is `browserName` in the encrypted `associate` message, a
+field of Cipher's that KeePassXC ignores. Any program can send anything, and
+what it sends is put into the question to the user, so only the names of known
+browsers are taken (`BROWSER_NAMES`). Any other is called "Browser", as is one
+that sends none.
+
+The name says which computer a browser is on, so the computer's host name is
+in the safe, and with it wherever the safe is synced or copied to. Only who can
+open the safe can read it.
+
+A pairing can be given a label of the user's own, in an item
+`Cipher_BrowserLabel_<name>`. The pairing's item and name are untouched, so the
+browser goes on working; an empty value means no label. Python does not read
+these.
+
+Two pairings under one and the same name, made apart (by a version that let the
+user type it), still come to one: the later one stays. The other browser is told
+that its association failed and has to be paired again. Keeping both would also
+bring back a revoked pairing whose name was given to another browser.
 
 A client has to have shown its key on this connection (`associate` or
 `test-associate`) before `set-login`, `get-totp`, the group requests and
 `generate-password`, and the safe that is open has to still hold that pairing.
-Only one pairing is asked about at a time; meanwhile others are refused.
+A connection can have one pairing waiting for an answer, and at most four can
+wait in all (`MAX_WAITING_PAIRINGS`); further ones are refused. The application
+shows one question at a time and each needs its own yes. It also has to see to it
+that a program that keeps asking does not wear the user down.
 
 ## Which entries a page is offered
 
@@ -147,8 +180,9 @@ wildcards and quoted exact addresses in further URLs are not read.
 - Entries in the recycle bin are not offered, filled, or given a one-time
   password, and the bin is not listed as a group, saved into or created into.
 - An update saves the old version to history first, if anything changes.
-- A second pairing under a name takes the name with ` (2)`; the dialog is given
-  a free name to suggest, and the host is told what was stored.
+- A pairing is not named by the user but generated (see "Pairings"), and a
+  second pairing under a name takes the name with ` (2)`; the host is told what
+  was stored.
 - Pairings can be listed and revoked, and a revoked one stops working at once.
 - Scheme and port are compared, public suffixes known, and further URLs read
   (above).
@@ -162,7 +196,7 @@ wildcards and quoted exact addresses in further URLs are not read.
   refuses a user name with `"` in it, and a second entry with the same title
   and user name in a group. Here the second is made; only the very same login
   (title, user name, password and URL) is not stored twice.
-- One question about a pairing at a time.
+- Pairing questions are limited: one per connection, four waiting in all.
 - `get-totp` for an HOTP entry is an error rather than a code.
 - The group tree is listed to a depth of 60, and a path of more than 32 new
   levels is refused.

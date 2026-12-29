@@ -13,8 +13,9 @@ use cipher_core::{Credentials, KeySource, Safe, Uuid};
 use cipher_gtk::config_manager as settings;
 use cipher_gtk::entry_page::EntryPage;
 use cipher_gtk::unlocked_database::UnlockedDatabase;
-use cipher_gtk::widgets::window::View;
+use cipher_gtk::widgets::window::{View, Window};
 use common::*;
+use gtk::glib;
 
 const TESTS: &[Test] = &[
     ("typing_while_a_merge_arrives", typing_during_merge),
@@ -39,7 +40,12 @@ const TESTS: &[Test] = &[
     ("quit_in_a_conflict", quit_in_a_conflict),
     ("two_sessions_on_one_file", two_sessions),
     ("a_merge_in_selection_mode", merge_in_selection_mode),
-    ("clipboard_clears_when_focused_again", clipboard_focus),
+    ("clipboard_clears_wherever_the_focus_is", clipboard_focus),
+    ("what_is_copied_by_hand_is_secret_too", copied_by_hand),
+    (
+        "clipboard_of_the_generator_is_secret_and_cleared",
+        clipboard_generator,
+    ),
     ("full_disk", full_disk),
     ("inactivity_timer", inactivity_timer),
     ("secrets_after_lock", secrets_after_lock),
@@ -584,13 +590,50 @@ fn inactivity_lock(app: &adw::Application) {
 fn clipboard(app: &adw::Application) {
     let path = safe_in("clip", one_entry);
     let (window, database) = open(app, &path);
+    let _keyboard = Keyboard::new(&window);
     database.copy_password(item(&database, "Mail").id);
     settle(&database);
     wait_until("the copy", || toasted(&window, "Password copied"));
-    let formats = window.clipboard().formats();
-    assert!(formats.contain_mime_type("x-kde-passwordManagerHint"));
+    assert_eq!(secret_hint(&window), "secret");
     let text = run(window.clipboard().read_text_future()).unwrap();
     assert_eq!(text.as_deref(), Some("hunter2"));
+}
+
+/// What clipboard managers are told about the copy.
+#[track_caller]
+fn secret_hint(window: &Window) -> String {
+    // GTK does not know the type of a clipboard that is not its own.
+    if let Some(offered) = seen_outside(&["-l"]) {
+        assert!(offered.contains("x-kde-passwordManagerHint"), "{offered}");
+        return seen_outside(&["-n", "-t", "x-kde-passwordManagerHint"]).unwrap_or_default();
+    }
+    let clipboard = window.clipboard();
+    let (stream, _) =
+        run(clipboard.read_future(&["x-kde-passwordManagerHint"], glib::Priority::DEFAULT))
+            .expect("the hint");
+    let bytes = run(stream.read_bytes_future(64, glib::Priority::DEFAULT)).expect("its value");
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// With no safe open the generator copies the same way.
+fn clipboard_generator(app: &adw::Application) {
+    let window = open_window(app);
+    assert!(window.unlocked_safe().is_none());
+    settings::settings().set_int("clear-clipboard", 1).unwrap();
+    let _keyboard = Keyboard::new(&window);
+    app.activate_action("password_generator", None);
+    wait_until("the generator", || window.visible_dialog().is_some());
+    let generator = window.visible_dialog().unwrap();
+    let copy = all::<gtk::Button>(&generator)
+        .into_iter()
+        .find(|button| button.label().as_deref() == Some("_Copy"))
+        .expect("no copy button");
+    copy.emit_clicked();
+    wait_until("the copy", || on_clipboard(&window));
+    assert_eq!(secret_hint(&window), "secret");
+    let text = run(window.clipboard().read_text_future()).unwrap();
+    assert!(text.is_some_and(|text| !text.is_empty()));
+    wait_until("the clearing", || !on_clipboard(&window));
 }
 
 fn quit_in_a_conflict(app: &adw::Application) {
@@ -657,36 +700,222 @@ fn merge_in_selection_mode(app: &adw::Application) {
 }
 
 /// The seat has a keyboard, and with it a focus, while `wtype` runs.
+/// A keyboard, and with it the focus, for as long as this lives.
+struct Keyboard(std::process::Child);
+
+impl Keyboard {
+    fn new(window: &Window) -> Self {
+        let keyboard = std::process::Command::new("wtype")
+            // The compositor takes a clipboard only from a program that was
+            // given a key or a click.
+            .args(["-s", "500", "-k", "Shift_L", "-s", "60000"])
+            .spawn()
+            .expect("wtype");
+        wait_until("the focus", || window.is_active());
+        spin(800);
+        Self(keyboard)
+    }
+}
+
+impl Drop for Keyboard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// The clipboard as another program sees it: what is offered, or the text.
+/// `None` without `wl-clipboard`, or if there is nothing on it.
+fn seen_outside(arguments: &[&str]) -> Option<String> {
+    let mut paste = std::process::Command::new("wl-paste")
+        .args(arguments)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    // This program is the one that has to answer.
+    wait_until("wl-paste", || paste.try_wait().unwrap().is_some());
+    let mut output = String::new();
+    std::io::Read::read_to_string(&mut paste.stdout.take()?, &mut output).ok()?;
+    (!output.is_empty()).then_some(output)
+}
+
 fn clipboard_focus(app: &adw::Application) {
     let path = safe_in("focusclip", one_entry);
     let (window, database) = open(app, &path);
-    settings::settings().set_int("clear-clipboard", 1).unwrap();
-    let Ok(mut keyboard) = std::process::Command::new("wtype")
-        .args(["-s", "9000", "-k", "Shift_L"])
-        .spawn()
-    else {
-        println!("    skipped, for there is no wtype");
-        return;
+    let clear_after = |seconds: i32| {
+        settings::settings()
+            .set_int("clear-clipboard", seconds)
+            .unwrap();
     };
-    wait_until("the focus", || window.is_active());
-    database.copy_password(item(&database, "Mail").id);
-    wait_until("the copy", || window.clipboard().content().is_some());
-    // It is cleared while the window has the focus.
-    wait_until("the clearing", || window.clipboard().content().is_none());
+    clear_after(3);
+    let keyboard = Keyboard::new(&window);
+    let mail = item(&database, "Mail").id;
+    let copy = || {
+        database.copy_password(mail);
+        wait_until("the copy", || on_clipboard(&window));
+    };
+    copy();
+    assert_eq!(seen_outside(&["-n"]).as_deref(), Some("hunter2"));
+    let offered = seen_outside(&["-l"]).unwrap_or_default();
+    assert!(offered.contains("x-kde-passwordManagerHint"), "{offered}");
+    // Klipper compares the value, which GTK alone would not give.
+    assert_eq!(
+        seen_outside(&["-n", "-t", "x-kde-passwordManagerHint"]).as_deref(),
+        Some("secret")
+    );
+    wait_until("the clearing", || !on_clipboard(&window));
+    assert_eq!(seen_outside(&["-n"]), None);
 
-    // Without the focus it waits, and is cleared when that comes back.
+    clear_after(1);
+
+    // Also while the user is where the password was needed.
     let other = gtk::Window::builder().title("other").build();
+    copy();
     other.present();
     wait_until("the other window", || !window.is_active());
-    database.copy_password(item(&database, "Mail").id);
-    wait_until("the copy", || window.clipboard().content().is_some());
+    assert_eq!(seen_outside(&["-n"]).as_deref(), Some("hunter2"));
     spin(1800);
-    assert!(window.clipboard().content().is_some());
+    assert!(!on_clipboard(&window));
+    assert_eq!(seen_outside(&["-n"]), None);
     other.destroy();
     wait_until("the focus", || window.is_active());
-    wait_until("the clearing", || window.clipboard().content().is_none());
-    let _ = keyboard.kill();
-    let _ = keyboard.wait();
+
+    // What another program has copied since is not touched.
+    copy();
+    let mut elsewhere = std::process::Command::new("wl-copy")
+        .args(["-f", "of another program"])
+        .spawn()
+        .expect("wl-copy");
+    wait_until("the other copy", || {
+        seen_outside(&["-n"]).as_deref() == Some("of another program")
+    });
+    spin(1800);
+    assert_eq!(seen_outside(&["-n"]).as_deref(), Some("of another program"));
+    let _ = elsewhere.kill();
+    let _ = elsewhere.wait();
+
+    // Nor is what was copied here since, before its own time.
+    clear_after(2);
+    copy();
+    spin(1200);
+    database.send_to_clipboard("second", "");
+    spin(1200);
+    assert_eq!(seen_outside(&["-n"]).as_deref(), Some("second"));
+    wait_until("the clearing", || !on_clipboard(&window));
+
+    // More than fits into a pipe, pasted here.
+    let long = "long secret ".repeat(30_000);
+    database.send_to_clipboard(&long, "");
+    let pasted = run(window.clipboard().read_text_future()).unwrap();
+    assert!(pasted.is_some_and(|pasted| pasted == long));
+
+    // Nothing is left behind by quitting.
+    copy();
+    cipher_gtk::clipboard::clear_at_exit();
+    wait_until("the clearing", || !on_clipboard(&window));
+    window.clipboard().set_text("mine");
+    cipher_gtk::clipboard::clear_at_exit();
+    assert!(on_clipboard(&window));
+    drop(keyboard);
+}
+
+/// Copying with the keyboard or the context menu, which the toolkit does.
+fn copied_by_hand(app: &adw::Application) {
+    let path = safe_in("byhand", |safe, root| {
+        let id = safe.add_entry(root, "Mail", "me", "hunter2").unwrap();
+        safe.set_otp(id, "JBSWY3DPEHPK3PXP").unwrap();
+        safe.set_attribute(id, "Pin", "4711", true).unwrap();
+    });
+    let (window, database) = open(app, &path);
+    let _keyboard = Keyboard::new(&window);
+    let text_of = |window: &Window| {
+        assert_eq!(secret_hint(window), "secret");
+        run(window.clipboard().read_text_future()).unwrap()
+    };
+    let page = open_page(&database, item(&database, "Mail").id);
+    let texts: Vec<gtk::Text> = all::<adw::PasswordEntryRow>(&page)
+        .iter()
+        .map(|row| all::<gtk::Text>(row).remove(0))
+        .collect();
+    assert_eq!(texts.len(), 3, "password, one-time password, attribute");
+    for text in &texts {
+        let whole = text.text();
+        text.select_region(0, -1);
+        window
+            .clipboard()
+            .set_content(None::<&gtk::gdk::ContentProvider>)
+            .unwrap();
+        text.emit_copy_clipboard();
+        assert!(!on_clipboard(&window), "hidden, yet copied");
+        text.set_visibility(true);
+        text.emit_copy_clipboard();
+        assert_eq!(text_of(&window), Some(whole.clone()));
+        text.select_region(1, 3);
+        text.activate_action("clipboard.copy", None).unwrap();
+        assert_eq!(text_of(&window).as_deref(), Some(&whole[1..3]));
+    }
+    // Cut, which the safe follows.
+    let password = &texts[0];
+    password.select_region(0, 3);
+    password.emit_cut_clipboard();
+    assert_eq!(text_of(&window).as_deref(), Some("hun"));
+    assert_eq!(password.text(), "ter2");
+    settle(&database);
+    let kept = run(database.session().password(item(&database, "Mail").id));
+    assert_eq!(kept.unwrap().as_str(), "ter2");
+    password.set_text("hunter2");
+    password.select_region(2, 2);
+    window.clipboard().set_text("before");
+    password.emit_copy_clipboard();
+    assert_eq!(
+        run(window.clipboard().read_text_future())
+            .unwrap()
+            .as_deref(),
+        Some("before"),
+        "nothing was selected"
+    );
+
+    // The buttons.
+    // The pages that are not in front have no part in this.
+    let copy_buttons: Vec<gtk::Button> = all::<gtk::Button>(&page)
+        .into_iter()
+        .filter(|button| {
+            button.is_mapped()
+                && button
+                    .tooltip_text()
+                    .is_some_and(|tip| tip.starts_with("Copy"))
+        })
+        .collect();
+    let copied: Vec<String> = copy_buttons
+        .iter()
+        .map(|button| {
+            window.clipboard().set_text("before");
+            button.emit_clicked();
+            spin(200);
+            text_of(&window).unwrap().into()
+        })
+        .collect();
+    for expected in ["me", "hunter2", "4711"] {
+        assert!(copied.iter().any(|text| text == expected), "{copied:?}");
+    }
+    assert!(copied
+        .iter()
+        .any(|text| text.len() == 6 && text.bytes().all(|b| b.is_ascii_digit())));
+
+    app.activate_action("password_generator", None);
+    wait_until("the generator", || window.visible_dialog().is_some());
+    let label = all::<gtk::Label>(&window.visible_dialog().unwrap())
+        .into_iter()
+        .find(|label| label.is_selectable())
+        .expect("the password");
+    label.set_label("p\u{e4}ss \u{1f511} word");
+    label.select_region(1, 6);
+    label.emit_copy_clipboard();
+    assert_eq!(text_of(&window).as_deref(), Some("\u{e4}ss \u{1f511}"));
+    window.clipboard().set_text("before");
+    button(&window.visible_dialog().unwrap(), "_Copy").emit_clicked();
+    assert_eq!(text_of(&window).as_deref(), Some(&*label.label()));
 }
 
 /// Needs a small file system of its own in `CIPHER_SMALL_DISK`.

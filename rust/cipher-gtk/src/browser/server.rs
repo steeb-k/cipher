@@ -415,7 +415,7 @@ impl Client {
                 let answer = Answer(Some(Box::new(move |name| {
                     let _ = events.send(Event::Answer(number, name));
                 })));
-                // There is one question at a time, so none is open here.
+                // The connection has one question at a time, so none is open here.
                 self.pairing = Some(Question {
                     number,
                     safe: safe.clone(),

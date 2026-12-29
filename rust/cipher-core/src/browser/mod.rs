@@ -17,6 +17,7 @@ pub use framing::{native_frame, FramingError, NativeFramer, SocketFramer, MAX_ME
 pub use matching::url_matches;
 pub use protocol::{
     BrowserHost, Config, Connection, ErrorCode, Handled, Integration, PairingOutcome,
-    PairingRequest, PendingPairing, SaveError, Signal, FEATURES, PROTOCOL_VERSION,
+    PairingRequest, PendingPairing, SaveError, Signal, FEATURES, MAX_WAITING_PAIRINGS,
+    PROTOCOL_VERSION,
 };
-pub use store::{Pairing, PAIRING_PREFIX};
+pub use store::{pairing_label, shown_pairing_name, Pairing, PAIRING_PREFIX};

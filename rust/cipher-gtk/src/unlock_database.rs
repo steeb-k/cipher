@@ -101,6 +101,7 @@ mod imp {
             self.parent_constructed();
             // The template cannot name the application icon.
             self.status_page.set_icon_name(Some(crate::config::APP_ID));
+            crate::clipboard::guard_field(&*self.password_entry);
         }
     }
 

@@ -7,6 +7,7 @@ use adw::subclass::prelude::*;
 use gettextrs::gettext;
 use gtk::glib;
 
+use crate::clipboard::copy_and_clear_later;
 use crate::config_manager;
 use crate::widgets::window::Window;
 
@@ -69,6 +70,7 @@ mod imp {
                     dialog.copy();
                 }
             });
+            crate::clipboard::guard_label(&self._password_label);
             obj.generate();
         }
     }
@@ -117,7 +119,7 @@ impl PasswordGeneratorDialog {
             return;
         }
 
-        // The safe's own clipboard handling clears it again later. The root is
+        // With a safe, copying counts as activity in it. The root is
         // the presenting window, except when the dialog floats in a window of
         // its own.
         let window = self.root().and_downcast::<Window>().or_else(|| {
@@ -132,9 +134,8 @@ impl PasswordGeneratorDialog {
             return;
         }
 
-        if let Some(display) = gtk::gdk::Display::default() {
-            display.clipboard().set_text(&password);
+        if let Some(window) = self.root().and_downcast::<gtk::Window>() {
+            copy_and_clear_later(&window, &password, &message, &imp._toast_overlay);
         }
-        imp._toast_overlay.add_toast(adw::Toast::new(&message));
     }
 }

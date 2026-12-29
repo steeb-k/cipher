@@ -123,6 +123,7 @@ impl CredentialsGroup {
         let imp = self.imp();
         imp._username_entry_row.set_text(username);
         imp._password_entry_row.set_text(password);
+        crate::clipboard::guard_field(&*imp._password_entry_row);
 
         let weak = self.downgrade();
         imp._username_entry_row.connect_changed(move |row| {

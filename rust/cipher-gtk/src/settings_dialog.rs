@@ -147,6 +147,7 @@ fn tray_action(settings: &gio::Settings, key: &'static str) -> gio::SimpleAction
     action
 }
 
+pub const RENAME_DIALOG: &str = "rename-browser";
 pub const PAIRED_BROWSERS: &str = "paired-browsers";
 
 impl SettingsDialog {
@@ -213,16 +214,21 @@ impl PairedBrowsers {
             let Some(list) = self.list.upgrade() else {
                 return;
             };
-            let names: Vec<String> = pairings.into_iter().map(|pairing| pairing.name).collect();
             let mut rows = self.rows.borrow_mut();
-            for (_, row) in rows.extract_if(.., |(name, _)| !names.contains(name)) {
+            for (_, row) in rows.extract_if(.., |(name, _)| {
+                !pairings.iter().any(|pairing| &pairing.name == name)
+            }) {
                 list.remove(&row);
             }
-            for name in &names {
-                if !rows.iter().any(|(there, _)| there == name) {
-                    let row = self.row(name);
-                    list.add_row(&row);
-                    rows.push((name.clone(), row));
+            for pairing in &pairings {
+                let shown = pairing.shown_name();
+                match rows.iter().find(|(there, _)| there == &pairing.name) {
+                    Some((_, row)) => row.set_title(&shown),
+                    None => {
+                        let row = self.row(&pairing.name, &shown);
+                        list.add_row(&row);
+                        rows.push((pairing.name.clone(), row));
+                    }
                 }
             }
             if rows.is_empty() {
@@ -234,10 +240,65 @@ impl PairedBrowsers {
         });
     }
 
-    fn row(self: &Rc<Self>, name: &str) -> adw::ActionRow {
+    /// Ask for a label for the pairing shown in `row`.
+    fn rename(self: &Rc<Self>, name: &str, row: &adw::ActionRow) {
+        let Some(dialog) = self.dialog.upgrade() else {
+            return;
+        };
+        let entry = adw::EntryRow::builder()
+            .title(gettext("Name"))
+            .activates_default(true)
+            .build();
+        entry.set_text(&row.title());
+        let list = gtk::ListBox::new();
+        list.set_selection_mode(gtk::SelectionMode::None);
+        list.add_css_class("boxed-list");
+        list.append(&entry);
+        let question = adw::AlertDialog::new(
+            Some(&gettext("Rename Browser")),
+            Some(&gettext("Leave the name empty to use the original one.")),
+        );
+        question.set_widget_name(RENAME_DIALOG);
+        question.set_extra_child(Some(&list));
+        question.add_response("cancel", &gettext("_Cancel"));
+        question.add_response("rename", &gettext("Rename"));
+        question.set_response_appearance("rename", adw::ResponseAppearance::Suggested);
+        question.set_default_response(Some("rename"));
+        question.set_close_response("cancel");
+        let (paired, name) = (Rc::downgrade(self), name.to_owned());
+        question.connect_response(Some("rename"), move |_, _| {
+            let Some(paired) = paired.upgrade() else {
+                return;
+            };
+            let label = entry.text().into();
+            let done = paired.session.rename_browser_pairing(name.clone(), label);
+            glib::spawn_future_local(async move {
+                if matches!(done.await, Some(Status::Written | Status::Unchanged)) {
+                    paired.refresh();
+                } else if let Some(dialog) = paired.dialog.upgrade() {
+                    dialog.add_toast(adw::Toast::new(&gettext("Could not save Safe")));
+                }
+            });
+        });
+        question.present(Some(&dialog));
+    }
+
+    fn row(self: &Rc<Self>, name: &str, shown: &str) -> adw::ActionRow {
         let row = adw::ActionRow::new();
         row.set_use_markup(false);
-        row.set_title(name);
+        row.set_title(shown);
+        let rename = gtk::Button::from_icon_name("document-edit-symbolic");
+        rename.set_tooltip_text(Some(&gettext("Rename")));
+        rename.set_valign(gtk::Align::Center);
+        rename.add_css_class("flat");
+        row.add_suffix(&rename);
+        let (paired, id) = (Rc::downgrade(self), name.to_owned());
+        let weak = row.downgrade();
+        rename.connect_clicked(move |_| {
+            if let (Some(paired), Some(row)) = (paired.upgrade(), weak.upgrade()) {
+                paired.rename(&id, &row);
+            }
+        });
         let revoke = gtk::Button::from_icon_name("user-trash-symbolic");
         revoke.set_tooltip_text(Some(&gettext("Revoke Access")));
         revoke.set_valign(gtk::Align::Center);

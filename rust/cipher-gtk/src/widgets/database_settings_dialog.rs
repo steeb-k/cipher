@@ -176,6 +176,9 @@ mod imp {
             self.rows
                 .set(rows)
                 .unwrap_or_else(|_| unreachable!("constructed once"));
+            crate::clipboard::guard_field(&*self.current_password_entry);
+            crate::clipboard::guard_field(&*self.new_password_entry);
+            crate::clipboard::guard_field(&*self.confirm_password_entry);
             self.hibp_stack.set_visible_child_name("button");
             self.hibp_refresh_button.set_widget_name("hibp-refresh");
             // Nothing is asked of the service before the button is pressed.

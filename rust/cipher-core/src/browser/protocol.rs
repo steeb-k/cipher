@@ -12,7 +12,7 @@ use serde_json::{json, Map, Value};
 
 use super::crypto::{increment_nonce, NaclBox, SecretKey, KEY_LENGTH, NONCE_LENGTH};
 use super::matching::url_matches;
-use super::store::is_storable;
+use super::store::pairing_label;
 use crate::model::{has_reference, EntryRef, GroupRef};
 use crate::{generate_password, GeneratorSettings, OtpKind, Safe, Uuid};
 
@@ -35,7 +35,34 @@ pub const FEATURES: [&str; 11] = [
     "lock-database",
 ];
 
-const DEFAULT_PAIRING_NAME: &str = "Browser";
+/// What a browser may call itself in the question to the user. Any program can
+/// ask, and one that chose its own words could pass for a part of Cipher or for
+/// another computer ("Firefox on my-phone").
+const BROWSER_NAMES: [&str; 21] = [
+    "Basilisk",
+    "Brave",
+    "Chrome",
+    "Chromium",
+    "Edge",
+    "Firefox",
+    "Firefox Developer Edition",
+    "Firefox Nightly",
+    "Floorp",
+    "GNU IceCat",
+    "IceCat",
+    "Iceweasel",
+    "LibreWolf",
+    "Mullvad Browser",
+    "Opera",
+    "Pale Moon",
+    "Tor Browser",
+    "Vivaldi",
+    "Waterfox",
+    "Zen",
+    "Zen Browser",
+];
+/// How many browsers can be waiting for the user's answer.
+pub const MAX_WAITING_PAIRINGS: usize = 4;
 /// Attributes with this start hold further URLs, as KeePassXC and
 /// Keepass2Android have it.
 const EXTRA_URL_PREFIX: &str = "KP2A_URL";
@@ -124,8 +151,9 @@ impl From<SaveError> for Failure {
 /// A browser asking to be paired.
 #[derive(Clone)]
 pub struct PairingRequest {
-    /// A name no pairing has yet.
-    pub suggested_name: String,
+    /// What the browser says it is, such as `Firefox`, if that is one that is
+    /// known. Any program can say so.
+    pub browser: Option<String>,
     /// The browser's identification key, in base64. Not for a log: whoever
     /// shows it is taken for that browser.
     pub key: String,
@@ -134,7 +162,7 @@ pub struct PairingRequest {
 impl fmt::Debug for PairingRequest {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.debug_struct("PairingRequest")
-            .field("suggested_name", &self.suggested_name)
+            .field("browser", &self.browser)
             .finish_non_exhaustive()
     }
 }
@@ -142,9 +170,9 @@ impl fmt::Debug for PairingRequest {
 /// How a pairing was stored.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PairingOutcome {
-    /// What the user chose.
+    /// The name the application gave.
     pub requested: String,
-    /// What it is stored as; differs if another browser had the name.
+    /// What it is stored as, which is what the browser is told.
     pub stored: String,
 }
 
@@ -162,9 +190,12 @@ pub trait BrowserHost {
     /// sees to that.
     fn change_safe(&mut self, change: &mut dyn FnMut(&mut Safe) -> bool) -> Result<(), SaveError>;
 
-    /// Ask the user whether this browser may have access, and under what name.
-    /// `None` if not. One question is asked at a time. The future is dropped if
-    /// the client goes away, and the question should go with it.
+    /// Ask the user whether this browser may have access. `None` if not, else
+    /// the name to show it by, which is made unique here. Up to
+    /// [`MAX_WAITING_PAIRINGS`] may be asked about at once, one per client;
+    /// the user is to be shown one at a time, and each needs its own yes. The
+    /// future is dropped if the client goes away, and the question should go
+    /// with it.
     fn approve_pairing(&mut self, request: &PairingRequest)
         -> impl Future<Output = Option<String>>;
 
@@ -216,17 +247,17 @@ struct Shared {
     next: u64,
     closers: BTreeMap<u64, Closer>,
     last_unlock: Option<Instant>,
-    /// Whether the user is being asked about a pairing.
-    asking: bool,
+    /// The connections that the user is being asked about.
+    asking: BTreeSet<u64>,
 }
 
-/// While it lives no other pairing is asked about. Dropped with the request,
-/// also when that is given up halfway.
-struct Question(Arc<Mutex<Shared>>);
+/// While it lives its connection asks nothing more, and it takes one of the
+/// places. Dropped with the request, also when that is given up halfway.
+struct Question(Arc<Mutex<Shared>>, u64);
 
 impl Drop for Question {
     fn drop(&mut self) {
-        lock_shared(&self.0).asking = false;
+        lock_shared(&self.0).asking.remove(&self.1);
     }
 }
 
@@ -278,14 +309,15 @@ impl Integration {
         }
     }
 
-    /// `None` if the user is already being asked: any local program can come
-    /// this far, and should not be able to fill the screen with questions.
-    fn ask(&self) -> Option<Question> {
+    /// `None` if this connection is already waiting or too many are: any
+    /// local program can come this far, and should not be able to pile up
+    /// questions.
+    fn ask(&self, connection: u64) -> Option<Question> {
         let mut shared = lock_shared(&self.shared);
-        if std::mem::replace(&mut shared.asking, true) {
+        if shared.asking.len() >= MAX_WAITING_PAIRINGS || !shared.asking.insert(connection) {
             return None;
         }
-        Some(Question(self.shared.clone()))
+        Some(Question(self.shared.clone(), connection))
     }
 
     fn may_ask_to_unlock(&self) -> bool {
@@ -311,8 +343,8 @@ pub enum Handled {
     AskPairing(PendingPairing),
 }
 
-/// A pairing that the user has not answered yet. While it lives no other is
-/// asked about.
+/// A pairing that the user has not answered yet. While it lives its
+/// connection asks for no other.
 pub struct PendingPairing {
     request: PairingRequest,
     question: Question,
@@ -373,6 +405,16 @@ fn flag(object: &Map<String, Value>, key: &str) -> bool {
 
 fn bytes<const N: usize>(base64: &str) -> Option<[u8; N]> {
     BASE64.decode(base64).ok()?.try_into().ok()
+}
+
+/// `browserName` of an association request, which Cipher Bridge adds and
+/// KeePassXC ignores: one of [`BROWSER_NAMES`], spelled as there.
+fn browser_name(payload: &Map<String, Value>) -> Option<String> {
+    let name = text(payload, "browserName")?.trim();
+    BROWSER_NAMES
+        .iter()
+        .find(|known| known.eq_ignore_ascii_case(name))
+        .map(|&known| known.to_owned())
 }
 
 fn id_text(id: Uuid) -> String {
@@ -910,19 +952,14 @@ impl Connection {
             .filter(|key| bytes::<KEY_LENGTH>(key).is_some())
             .ok_or(ErrorCode::AssociationFailed)?
             .to_owned();
-        let (hash, suggested_name) = read(host, |safe| {
-            Ok((
-                hash_of(safe)?,
-                safe.free_pairing_name(DEFAULT_PAIRING_NAME, &key),
-            ))
-        })?;
+        let hash = read(host, hash_of)?;
         let question = self
             .integration
-            .ask()
+            .ask(self.id)
             .ok_or(ErrorCode::ActionCancelledOrDenied)?;
         Ok(PendingPairing {
             request: PairingRequest {
-                suggested_name,
+                browser: browser_name(payload),
                 key,
             },
             question,
@@ -950,10 +987,7 @@ impl Connection {
         drop(question);
         let key = request.key;
         let requested = name
-            .map(|name| {
-                let name: String = name.chars().filter(|&c| is_storable(c)).collect();
-                name.trim().to_owned()
-            })
+            .map(|name| pairing_label(&name))
             .filter(|name| !name.is_empty())
             .ok_or(ErrorCode::ActionCancelledOrDenied)?;
         let stored = change(&self.integration, host, |safe| {
@@ -961,7 +995,7 @@ impl Connection {
             if hash_of(safe)? != hash {
                 return Err(ErrorCode::DatabaseNotOpened.into());
             }
-            Ok(safe.add_browser_pairing(&requested, &key))
+            Ok(safe.add_generated_browser_pairing(&requested, &key))
         })?;
         self.prove(&client_id, &stored, &key);
         let outcome = PairingOutcome {

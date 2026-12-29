@@ -426,9 +426,21 @@ pub fn dialog<T: IsA<adw::Dialog>>(window: &Window) -> T {
 /// Answers the dialog the way a click does.
 pub fn respond(window: &Window, response: &str) {
     let dialog: adw::AlertDialog = dialog(window);
+    // As with one that is held back for a moment.
+    wait_until("the button", || dialog.is_response_enabled(response));
     let label = dialog.response_label(response);
     button(&dialog, &label).emit_clicked();
     spin(400);
+}
+
+/// What a keyboard sends, as `wtype` takes it. While this runs there is one, so
+/// that the window in front has the focus.
+pub fn keyboard(arguments: &[&str]) {
+    let mut keyboard = Command::new("wtype")
+        .args(arguments)
+        .spawn()
+        .expect("wtype");
+    wait_until("the typing", || keyboard.try_wait().unwrap().is_some());
 }
 
 pub fn set_mode(path: &Path, mode: u32) {
@@ -471,4 +483,9 @@ pub fn key(password: &str) -> Key {
         password: Some(zeroize::Zeroizing::new(password.into())),
         ..Default::default()
     }
+}
+
+/// Whether there is anything on the clipboard, by this program or another.
+pub fn on_clipboard(window: &Window) -> bool {
+    !window.clipboard().formats().mime_types().is_empty() || window.clipboard().content().is_some()
 }

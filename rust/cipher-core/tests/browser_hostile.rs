@@ -5,7 +5,6 @@
 mod browser_support;
 mod features_support;
 
-use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -14,7 +13,8 @@ use std::time::Duration;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use browser_support::{block_on, code, integration, Answer, Client, Host};
 use cipher_core::browser::{
-    BrowserHost, Integration, NaclBox, PairingRequest, SaveError, SecretKey, FEATURES,
+    BrowserHost, Handled, Integration, NaclBox, PairingRequest, SaveError, SecretKey, FEATURES,
+    MAX_WAITING_PAIRINGS,
 };
 use cipher_core::{Credentials, KdfSeed, Safe};
 use features_support::{entry, new_safe, root};
@@ -266,7 +266,7 @@ fn a_change_that_fails_is_not_there_afterward() {
     assert!(*host.safe().document() == before);
     // The pairing that was not kept proves nothing.
     host.fail_save = false;
-    second.id = "Browser (2)".into();
+    second.id = new_safe().add_generated_browser_pairing("Browser (2)", &second.id_key);
     assert_eq!(code(&second.test_associate(&mut host)), 8);
     let reply = second.request(&mut host, "generate-password", json!({}));
     assert_eq!(code(&reply), 8);
@@ -293,7 +293,7 @@ impl BrowserHost for SharedHost {
     }
 
     async fn approve_pairing(&mut self, request: &PairingRequest) -> Option<String> {
-        Some(request.suggested_name.clone())
+        Some(request.browser.clone().unwrap_or_else(|| "Browser".into()))
     }
 
     fn request_unlock(&mut self) {}
@@ -437,52 +437,44 @@ fn turn_off_at_any_moment_ends_every_client_and_then_nothing_changes() {
 }
 
 /// Never answers.
-struct Undecided(Host);
-
-impl BrowserHost for Undecided {
-    fn with_safe(&mut self, read: &mut dyn FnMut(&Safe)) -> bool {
-        self.0.with_safe(read)
-    }
-
-    fn change_safe(&mut self, _: &mut dyn FnMut(&mut Safe) -> bool) -> Result<(), SaveError> {
-        unreachable!()
-    }
-
-    async fn approve_pairing(&mut self, _: &PairingRequest) -> Option<String> {
-        std::future::pending().await
-    }
-
-    fn request_unlock(&mut self) {}
-
-    fn lock(&mut self) {}
-
-    fn icon_color(&mut self) -> String {
-        String::new()
-    }
-}
-
 #[test]
-fn the_user_is_asked_one_thing_at_a_time() {
+fn only_a_few_browsers_can_be_waiting_for_an_answer() {
     let mut other = host();
     let integration = integration();
-    let mut first = Client::new(&integration);
-    first.exchange_keys(&mut other);
-    let mut second = Client::new(&integration);
-    second.exchange_keys(&mut other);
+    let mut waiting: Vec<Client> = (0..MAX_WAITING_PAIRINGS)
+        .map(|_| {
+            let mut client = Client::new(&integration);
+            client.exchange_keys(&mut other);
+            client
+        })
+        .collect();
+    let mut late = Client::new(&integration);
+    late.exchange_keys(&mut other);
+    let ask = |client: &mut Client| {
+        let message = client.envelope("associate", &{
+            let mut payload = client.association();
+            payload["action"] = "associate".into();
+            payload
+        });
+        client
+            .connection
+            .start(&mut host(), message.0.to_string().as_bytes())
+    };
 
-    let payload = json!({"action": "associate", "idKey": first.id_key});
-    let message = first.envelope("associate", &payload).0.to_string();
-    let mut undecided = Undecided(host());
-    {
-        let mut asking =
-            std::pin::pin!(first.connection.handle(&mut undecided, message.as_bytes()));
-        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-        assert!(asking.as_mut().poll(&mut context).is_pending());
-        assert_eq!(code(&second.associate(&mut other)), 6);
-        assert!(other.asked.is_empty());
-    }
-    // The first client went away, and with it the question.
-    second.associate(&mut other).unwrap();
+    let pending: Vec<_> = waiting
+        .iter_mut()
+        .map(|client| match ask(client) {
+            Handled::AskPairing(pairing) => pairing,
+            Handled::Reply(_) => panic!("not asked about"),
+        })
+        .collect();
+    // One connection asks once at a time, and there is no further place.
+    assert_eq!(code(&waiting[0].associate(&mut other)), 6);
+    assert_eq!(code(&late.associate(&mut other)), 6);
+    assert!(other.asked.is_empty());
+    // Those went away, and with them their questions.
+    drop(pending);
+    late.associate(&mut other).unwrap();
     assert_eq!(other.asked.len(), 1);
 }
 
@@ -498,7 +490,7 @@ fn a_browsers_key_is_not_logged() {
     let mut host = host();
     let client = Client::paired(&integration(), &mut host);
     let request = PairingRequest {
-        suggested_name: "Browser".into(),
+        browser: Some("Browser".into()),
         key: client.id_key.clone(),
     };
     let pairings = host.safe().browser_pairings();

@@ -15,6 +15,7 @@ pub mod autostart;
 pub mod backup;
 pub mod browser;
 pub mod causes;
+pub mod clipboard;
 pub mod color_widget;
 pub mod config;
 pub mod config_manager;

@@ -22,6 +22,7 @@ pub(crate) fn password_list(title: &str) -> (gtk::ListBox, adw::PasswordEntryRow
         .activates_default(true)
         .title(title)
         .build();
+    crate::clipboard::guard_field(&entry);
     let list = gtk::ListBox::new();
     list.set_selection_mode(gtk::SelectionMode::None);
     list.add_css_class("boxed-list");

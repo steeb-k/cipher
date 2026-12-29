@@ -97,9 +97,10 @@ impl BrowserHost for Host {
     }
 
     async fn approve_pairing(&mut self, request: &PairingRequest) -> Option<String> {
-        self.asked.push(request.suggested_name.clone());
+        let name = request.browser.clone().unwrap_or_else(|| "Browser".into());
+        self.asked.push(name.clone());
         match std::mem::replace(&mut self.answer, Answer::Accept) {
-            Answer::Accept => Some(request.suggested_name.clone()),
+            Answer::Accept => Some(name),
             Answer::Name(name) => {
                 self.answer = Answer::Name(name);
                 Some(name.to_owned())
@@ -110,11 +111,11 @@ impl BrowserHost for Host {
             }
             Answer::TurnOffThenAccept(integration) => {
                 integration.turn_off();
-                Some(request.suggested_name.clone())
+                Some(name)
             }
             Answer::SwitchSafeThenAccept(other) => {
                 self.safe = Some(*other);
-                Some(request.suggested_name.clone())
+                Some(name)
             }
         }
     }
@@ -155,6 +156,11 @@ pub fn random<const N: usize>() -> [u8; N] {
     let mut bytes = [0; N];
     getrandom::fill(&mut bytes).unwrap();
     bytes
+}
+
+/// The part of a pairing's name that is shown.
+pub fn shown(name: impl AsRef<str>) -> String {
+    cipher_core::browser::shown_pairing_name(name.as_ref())
 }
 
 /// The `errorCode` of an error reply.

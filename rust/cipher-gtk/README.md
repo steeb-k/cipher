@@ -260,12 +260,30 @@ handing the interface back, the product names, and the waiting for a touch.
   whichever is served by the time of the answer. Nothing on the main loop is
   borrowed. No lock is held while the user is asked, and the client is answered
   meanwhile.
-- `service.rs`: the setting, the pairing question, the signals. If another
+- `service.rs`: the setting, the pairing questions, the signals. If another
   instance is listening, the switch in the settings shows off and says why, and
   switching it tries again.
+- `naming.rs`: the name a browser is paired under: what it says it is, the
+  computer's host name and the date. A Flatpak shares the host's host name, so
+  this needs no permission. The name is in the safe, so the computer's name goes
+  wherever the safe is synced to, readable for whoever can open it.
 - `native_host.rs`: the manifests. Development builds do not register, and
   neither does a build without `cipher-proxy` beside it. A build that starts
   with integration off leaves the manifests alone.
+
+Any program of the user can ask to be paired, and a yes gives it every password
+the safe has for a page. So the question (`service.rs`):
+
+- comes one at a time, over the window of the safe it is about, and names that
+  safe. The browser's name is one of a fixed list or not shown;
+- has Cancel for Enter, Escape and closing. "Connect" is off for the first
+  second, and again for a second whenever the window gets the focus, so that a
+  key or click that was under way does not answer it;
+- ends when the browser goes away, the safe is locked or its window closes.
+  Those that wait for that safe end with it;
+- is not asked for ten minutes after three in a row, within ten minutes, ended
+  without a yes. A browser that goes away counts too, or reconnecting would get
+  around it. The user is told. Switching integration off and on forgives.
 
 At most 32 clients are served. One that has not exchanged keys within 60 seconds
 is dropped, so that idle connections do not keep browsers out. A program of the
@@ -416,7 +434,11 @@ Deliberate, where Python is wrong:
 - Creating and unlocking wait for a key file that is still being read.
 - A safe that has a key file and no password at all, which KeePassXC can make,
   opens with the password left empty.
-- Copied text carries the hint that tells clipboard managers not to keep it.
+- Copied text carries the hint that tells clipboard managers not to keep it
+  (`x-kde-passwordManagerHint`). GTK tells other programs only that the hint is
+  there, not its value, which KDE's Klipper compares: it recorded every
+  password. So on Wayland secrets are offered by `src/clipboard/wayland.rs`,
+  and by GTK only where that is refused, and on X11.
 - A page that is replaced after a merge keeps the focus, the cursor and what was
   typed meanwhile.
 - Changes that were set aside on locking are announced, and so are ones that the
@@ -429,8 +451,10 @@ Deliberate, where Python is wrong:
   works whatever characters the title has.
 - Attribute names may contain quotes. A copied attribute leaves the clipboard
   like any other secret.
-- The warning before deleting for good also counts what is in a group inside
-  the recycle bin.
+- Deleting asks first whenever something goes for good: a selection, also when
+  nothing else is in it, what is in a group inside the recycle bin, and a single
+  entry or group by its own menu. Python asks only about a mix, and looks at the
+  bin's own items.
 - An attachment's name is reduced to its last component before it is used as a
   file name.
 - A safe that is locked while it holds changes that could not be written says
@@ -448,7 +472,16 @@ Deliberate, where Python is wrong:
 - A safe that uses a smart card or a YubiKey keeps it through a credential
   change unless it is removed there.
 - A YubiKey is not needed to save.
-- A browser can be seen in the settings and revoked.
+- A browser can be seen in the settings, renamed and revoked.
+- Pairing a browser is one "Connect" button. Nobody names it. Requests that
+  arrive together are asked about one after another.
+- The password generator marks what it copies as secret and clears it later,
+  also when no safe is open. So does copying or cutting by keyboard or menu from
+  a password field that is shown, and from the generator's label. Text that is
+  only selected is not marked: GTK puts it on the primary selection.
+- The clipboard is cleared when its time is up, wherever the focus is, and on
+  quitting. Python waits until the window is focused again, and the password is
+  mostly needed elsewhere.
 - A pairing question closes when its browser goes away, and a pairing is
   reported as made only once it is saved.
 - Switching integration off disconnects every browser.

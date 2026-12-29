@@ -4,6 +4,7 @@
 //! `gsecrets/browser/`.
 
 pub mod host;
+pub mod naming;
 pub mod native_host;
 pub mod server;
 pub mod service;

@@ -20,8 +20,9 @@ use adw::subclass::prelude::*;
 use cipher_core::{Error, ExitOutcome, Safe, Uuid};
 use futures_util::StreamExt;
 use gettextrs::{gettext, ngettext};
-use gtk::{gdk, gio, glib};
+use gtk::{gio, glib};
 
+use crate::clipboard::copy_and_clear_later;
 use crate::config_manager;
 use crate::element::{self, Element};
 use crate::entry_page::EntryPage;
@@ -831,6 +832,26 @@ impl UnlockedDatabase {
             return;
         };
         let snapshot = self.snapshot();
+        // From the recycle bin it goes for good, as in a selection.
+        if snapshot
+            .recycle_bin
+            .is_some_and(|bin| snapshot.is_inside(open, bin))
+        {
+            let weak = self.downgrade();
+            self.ask_to_delete_for_good(move || {
+                if let Some(page) = weak.upgrade() {
+                    if page.is_live() && page.open_id() == Some(open) {
+                        page.delete_open_now(open);
+                    }
+                }
+            });
+        } else {
+            self.delete_open_now(open);
+        }
+    }
+
+    fn delete_open_now(&self, open: Uuid) {
+        let snapshot = self.snapshot();
         let Some(parent) = snapshot.get(open).and_then(|item| item.parent) else {
             return;
         };
@@ -1280,63 +1301,6 @@ fn cursor(input: &gtk::Widget) -> i32 {
     input
         .downcast_ref::<gtk::TextView>()
         .map_or(0, |view| view.buffer().cursor_position())
-}
-
-/// `send_to_clipboard`: copies, says so in `overlay`, and empties the
-/// clipboard after the configured time if it still holds this.
-pub fn copy_and_clear_later(
-    window: &Window,
-    text: &str,
-    message: &str,
-    overlay: &adw::ToastOverlay,
-) {
-    let message = if message.is_empty() {
-        gettext("Copied")
-    } else {
-        message.to_owned()
-    };
-    let clipboard = window.clipboard();
-    // The hint by which clipboard managers know not to keep something.
-    let content = gdk::ContentProvider::new_union(&[
-        gdk::ContentProvider::for_value(&text.to_value()),
-        gdk::ContentProvider::for_bytes(
-            "x-kde-passwordManagerHint",
-            &glib::Bytes::from_static(b"secret"),
-        ),
-    ]);
-    if let Err(err) = clipboard.set_content(Some(&content)) {
-        log::error!("Could not copy to the clipboard: {err}");
-        return;
-    }
-    overlay.add_toast(adw::Toast::new(&message));
-
-    let clear = move |clipboard: &gdk::Clipboard| {
-        if clipboard.content().as_ref() == Some(&content) {
-            log::debug!("Clipboard cleared");
-            let _ = clipboard.set_content(None::<&gdk::ContentProvider>);
-        }
-    };
-    let seconds = config_manager::get_clear_clipboard().max(0) as u32;
-    let window = window.downgrade();
-    glib::timeout_add_seconds_local_once(seconds, move || {
-        let Some(window) = window.upgrade() else {
-            return clear(&clipboard);
-        };
-        if window.is_active() {
-            clear(&clipboard);
-        } else {
-            log::debug!("Could not clear the clipboard, it will clear on new focus");
-            let handler = std::cell::Cell::new(None::<glib::SignalHandlerId>);
-            let handler = Rc::new(handler);
-            let own = handler.clone();
-            handler.set(Some(window.connect_is_active_notify(move |window| {
-                clear(&clipboard);
-                if let Some(id) = own.take() {
-                    window.disconnect(id);
-                }
-            })));
-        }
-    });
 }
 
 impl UnlockedSafe for UnlockedDatabase {

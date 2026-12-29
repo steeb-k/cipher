@@ -854,6 +854,24 @@ impl SafeSession {
         })
     }
 
+    /// Give a paired browser a label of the user's own, and write that.
+    pub fn rename_browser_pairing(
+        &self,
+        name: String,
+        label: String,
+    ) -> impl Future<Output = Option<Status>> {
+        self.send(Pending::Other, move |worker| {
+            let report = worker.without_draft(|worker| {
+                worker
+                    .session
+                    .edit_and_save(|safe| safe.rename_browser_pairing(&name, &label))
+            });
+            worker.note(&report);
+            worker.changed = true;
+            report.status
+        })
+    }
+
     /// Write over whatever the file holds now.
     pub fn overwrite(&self) -> impl Future<Output = Option<Status>> {
         self.send(Pending::Other, |worker| {

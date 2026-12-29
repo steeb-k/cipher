@@ -29,7 +29,7 @@ impl BrowserHost for App {
     }
 
     async fn approve_pairing(&mut self, request: &PairingRequest) -> Option<String> {
-        Some(request.suggested_name.clone())
+        Some(request.browser.clone().unwrap_or_else(|| "Browser".into()))
     }
 
     fn request_unlock(&mut self) {}
@@ -83,17 +83,18 @@ fn a_pairing_and_a_login_reach_the_file() {
     };
     let id_key = base64(&SecretKey::from_bytes([9; 32]).public_key());
     let paired = request(&mut app, json!({"action": "associate", "idKey": id_key}));
-    assert_eq!(paired["id"], "Browser");
+    let id = paired["id"].as_str().unwrap().to_owned();
+    assert_eq!(cipher_core::browser::shown_pairing_name(&id), "Browser");
     let stored = request(
         &mut app,
-        json!({"action": "set-login", "id": "Browser", "url": "https://example.com/",
+        json!({"action": "set-login", "id": id, "url": "https://example.com/",
                "login": "alice", "password": "pw"}),
     );
     assert_eq!(stored["success"], "true");
     assert!(!app.0.is_dirty());
 
     let again = Safe::open(&std::fs::read(&path).unwrap(), Credentials::password("p")).unwrap();
-    assert_eq!(again.browser_pairing("Browser"), Some(id_key));
+    assert_eq!(again.browser_pairing(&id), Some(id_key));
     let entry = again.entries().next().unwrap();
     assert_eq!(entry.username().unwrap().as_str(), "alice");
     assert_eq!(entry.url().unwrap().as_str(), "https://example.com/");

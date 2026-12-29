@@ -72,6 +72,7 @@ fn startup(app: &adw::Application) {
     crate::ensure_types();
     gtk::Window::set_default_icon_name(config::APP_ID);
 
+    crate::clipboard::start();
     setup_actions(app);
     for (action, accel) in ACCELERATORS {
         app.set_accels_for_action(action, &[accel]);
@@ -351,6 +352,7 @@ fn shutdown(app: &adw::Application) {
     // First, so that no browser changes a safe after it was saved. What one is
     // changing already comes before that in the queue of the safe's thread.
     service::stop();
+    crate::clipboard::clear_at_exit();
     // Whatever is still unsaved by now has no other chance.
     save_before_exit(app);
     tray::stop();

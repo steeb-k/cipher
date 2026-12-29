@@ -399,6 +399,12 @@ fn groups_selection_and_delete(app: &adw::Application) {
     assert_eq!(listed(&database), ["one"]);
     open_page(&database, one);
     activate(&window, "win.element.delete");
+    respond(&window, "cancel");
+    settle(&database);
+    assert!(has_item(&database, "one"), "deleted for good all the same");
+    assert!(database.entry_page().is_some_and(|page| page.is_mapped()));
+    activate(&window, "win.element.delete");
+    respond(&window, "delete");
     settle(&database);
     assert!(toasted(&window, "Deletion completed"));
     assert!(!has_item(&database, "one"));
@@ -945,12 +951,12 @@ fn dialogs(app: &adw::Application) {
     settings::settings().set_int("clear-clipboard", 1).unwrap();
     database.copy_password(item(&database, "Mail").id);
     wait_until("the copy", || toasted(&window, "Password copied"));
-    assert!(window.clipboard().content().is_some());
+    assert!(on_clipboard(&window));
     // There is no keyboard here, so the window is never the active one and the
     // clipboard waits for that to change.
     spin(2500);
     window.notify("is-active");
-    assert!(window.clipboard().content().is_none());
+    assert!(!on_clipboard(&window));
 }
 
 fn merge_and_copy(app: &adw::Application) {

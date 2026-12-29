@@ -87,6 +87,8 @@ mod imp {
         fn constructed(&self) {
             self.parent_constructed();
             let obj = self.obj();
+            crate::clipboard::guard_field(&*self.password_row);
+            crate::clipboard::guard_field(&*self.password_confirm_row);
             let generator = gtk::MenuButton::builder()
                 .icon_name("dice3-symbolic")
                 .popover(&self.generator)

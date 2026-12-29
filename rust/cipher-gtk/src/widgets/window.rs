@@ -638,6 +638,7 @@ impl Window {
 
     /// Closes for real, even when running in the background is enabled.
     pub fn close_for_quit(&self) {
+        self.refuse_browsers();
         // A window with a dialog open answers close() by closing the dialog
         // and nothing else.
         for _attempt in 0..8 {
@@ -653,6 +654,15 @@ impl Window {
             // GTK ignores close() on a window that was never shown, as after
             // starting minimized. Python cannot be quit from the tray then.
             self.destroy();
+        }
+    }
+
+    /// Ends the questions about browsers that ask for this window's safe. More
+    /// may be waiting than the one that is shown, and each would come up in turn
+    /// and take the place of closing.
+    fn refuse_browsers(&self) {
+        if let Some(session) = self.unlocked_safe().and_then(|safe| safe.session()) {
+            crate::browser::service::refuse_questions(&session);
         }
     }
 
@@ -739,6 +749,8 @@ impl Window {
                     // GTK ignores close() from within close-request, so this must
                     // not depend on the save finishing later.
                     glib::idle_add_local_once(move || {
+                        // One may have asked while the safe was being saved.
+                        window.refuse_browsers();
                         window.imp().quitting.set(quitting);
                         window.close();
                     });

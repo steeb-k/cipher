@@ -517,6 +517,16 @@ const NEW_STRINGS: &[&str] = &[
     "there is already a file of that name",
     "Unable to create database: {cause}",
     "Choose Another _Folder…",
+    "Connect Browser?",
+    "Connect",
+    "{browser} wants to connect to the safe “{safe}”. It will be able to read passwords from it. Only connect if you started this yourself.",
+    "A browser wants to connect to the safe “{safe}”. It will be able to read passwords from it. Only connect if you started this yourself.",
+    "{browser} on {computer}, {date}",
+    "{browser}, {date}",
+    "Too many requests to connect a browser. New ones are refused for a while. Try again later.",
+    "Rename",
+    "Rename Browser",
+    "Leave the name empty to use the original one.",
 ];
 
 /// Every literal passed to `gettext` is a msgid of the Python application, so

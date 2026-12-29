@@ -350,7 +350,9 @@ fn quick_afterward(app: &adw::Application) {
     lock_now(&window);
     let old = &PASSWORD[PASSWORD.len() - 4..];
     try_password(&window, old);
-    spin(800);
+    // However long that takes: until then another attempt is not taken.
+    let page = window.unlock_page().unwrap();
+    wait_until("the refusal", || button(&page, "_Unlock").is_sensitive());
     assert_eq!(window.view(), View::UnlockDatabase, "the old key was kept");
     unlock(&window, NEWER);
     lock_now(&window);

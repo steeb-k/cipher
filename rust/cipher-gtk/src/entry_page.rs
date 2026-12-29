@@ -260,6 +260,7 @@ impl EntryPage {
         imp.credentials_group.fill(&item.username, &detail.password);
 
         imp.otp_secret_entry_row.set_text(&detail.otp_secret);
+        crate::clipboard::guard_field(&*imp.otp_secret_entry_row);
         imp.otp.replace(detail.otp.clone());
         self.update_otp();
 
@@ -680,6 +681,7 @@ impl EntryPage {
             .title(glib::markup_escape_text(&attribute.key))
             .text(attribute.value.as_str())
             .build();
+        crate::clipboard::guard_field(&row);
         let button = |icon: &str, tooltip: &str| {
             let button = gtk::Button::from_icon_name(icon);
             button.set_valign(gtk::Align::Center);

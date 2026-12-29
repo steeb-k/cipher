@@ -7,7 +7,7 @@ mod features_support;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use browser_support::{block_on, code, integration, random, Answer, Client, Host};
+use browser_support::{block_on, code, integration, random, shown, Answer, Client, Host};
 use cipher_core::browser::{Pairing, Signal, FEATURES, PAIRING_PREFIX};
 use cipher_core::xml::Element;
 use cipher_core::{merge, Credentials, KdfSeed, Safe, Time, Uuid};
@@ -60,15 +60,16 @@ fn pairing_and_the_database_hash() {
     assert_eq!(hash["cipherVersion"], "9.8.7");
 
     let reply = client.associate(&mut host).unwrap();
-    assert_eq!(reply["id"], "Browser");
+    let id = reply["id"].as_str().unwrap();
+    assert_eq!(shown(id), "Browser");
     assert_eq!(reply["hash"], hash["hash"]);
     assert_eq!(host.saves, 1);
     assert_eq!(
         host.safe().custom_data(),
-        [("Cipher_Browser_Browser".to_owned(), client.id_key.clone())]
+        [(format!("Cipher_Browser_{id}"), client.id_key.clone())]
     );
     let again = client.test_associate(&mut host).unwrap();
-    assert_eq!(again["id"], "Browser");
+    assert_eq!(again["id"], id);
 }
 
 /// What Python wrote: the items have no time, and the hash is over the root
@@ -100,25 +101,26 @@ fn a_second_browser_does_not_replace_the_first() {
     let integration = integration();
     let mut first = Client::paired(&integration, &mut host);
     let mut second = Client::paired(&integration, &mut host);
-    assert_eq!(host.asked, ["Browser", "Browser (2)"]);
-    assert_eq!(second.id, "Browser (2)");
+    assert_eq!(host.asked, ["Browser", "Browser"]);
+    assert_eq!(shown(&second.id), "Browser (2)");
     first.test_associate(&mut host).unwrap();
     second.test_associate(&mut host).unwrap();
 
-    // The user types a name that is taken.
+    // The application gives a name that is taken.
     host.answer = Answer::Name("  Browser  ");
     let third = Client::paired(&integration, &mut host);
-    assert_eq!(third.id, "Browser (3)");
+    assert_eq!(shown(&third.id), "Browser (3)");
     let outcome = host.paired.last().unwrap();
     assert_eq!(
-        (outcome.requested.as_str(), outcome.stored.as_str()),
-        ("Browser", "Browser (3)")
+        (outcome.requested.as_str(), &outcome.stored),
+        ("Browser", &third.id)
     );
 
     // The same browser again keeps its name.
     host.answer = Answer::Name("Browser");
+    let before = first.id.clone();
     first.associate(&mut host).unwrap();
-    assert_eq!(first.id, "Browser");
+    assert_eq!(first.id, before);
     assert_eq!(host.safe().browser_pairings().len(), 3);
 }
 
@@ -133,8 +135,8 @@ fn a_revoked_pairing_is_refused_even_on_an_open_connection() {
         Safe::open(&file, Credentials::password("p")).unwrap()
     };
 
-    assert!(host.safe_mut().revoke_browser_pairing("Browser"));
-    assert!(!host.safe_mut().revoke_browser_pairing("Browser"));
+    assert!(host.safe_mut().revoke_browser_pairing(&client.id));
+    assert!(!host.safe_mut().revoke_browser_pairing(&client.id));
     assert!(host.safe().browser_pairings().is_empty());
     assert_eq!(code(&client.logins(&mut host, PAGE)), 10);
     assert_eq!(code(&client.test_associate(&mut host)), 8);
@@ -165,16 +167,17 @@ fn a_revoked_pairing_is_refused_even_on_an_open_connection() {
 
     // And the name is free again.
     let again = Client::paired(&integration, &mut host);
-    assert_eq!(again.id, "Browser");
+    assert_eq!(shown(&again.id), "Browser");
     assert_eq!(
         host.safe().browser_pairings(),
         [Pairing {
-            name: "Browser".into(),
+            name: again.id.clone(),
+            label: String::new(),
             key: again.id_key.clone()
         }]
     );
     merge(&mut older, host.safe()).unwrap();
-    assert_eq!(older.browser_pairing("Browser"), Some(again.id_key));
+    assert_eq!(older.browser_pairing(&again.id), Some(again.id_key));
 }
 
 #[test]
@@ -184,7 +187,7 @@ fn a_pairing_of_one_safe_counts_for_no_other() {
     let mut client = Client::paired(&integration, &mut host);
     // The same name, with another browser's key.
     let mut other = new_safe();
-    other.add_browser_pairing("Browser", "c29tZWJvZHkgZWxzZQ==");
+    other.add_browser_pairing(&client.id, "c29tZWJvZHkgZWxzZQ==");
     host.safe = Some(other);
     assert_eq!(
         code(&client.request(&mut host, "get-database-groups", json!({}))),
@@ -914,4 +917,216 @@ fn revoking_one_of_several_pairings_dates_that_one() {
     let left = merged(&mut b, &mut a);
     let names: Vec<&str> = left.iter().map(|pairing| pairing.name.as_str()).collect();
     assert_eq!(names, ["Second", "Third"]);
+}
+
+/// Two devices that are not in touch pair the same browser on machines of the
+/// same name at the same moment, and then sync (issue #12).
+#[test]
+fn browsers_paired_apart_by_generated_names_both_stay() {
+    let visible = "Firefox on localhost, 2026-12-29";
+    let moment = Time::from_unix(1_700_000_000);
+    let (mut a, mut b) = copies(&mut one_login().0.safe.unwrap());
+    let first = a.add_generated_browser_pairing(visible, "a2V5IGE=");
+    let second = b.add_generated_browser_pairing(visible, "a2V5IGI=");
+    assert_ne!(first, second);
+    assert_eq!(
+        (shown(&first), shown(&second)),
+        (visible.into(), visible.into())
+    );
+    at_time(&mut a, &first, moment);
+    at_time(&mut b, &second, moment);
+    let left = merged(&mut a, &mut b);
+    assert_eq!(left.len(), 2);
+    for (name, key) in [(first, "a2V5IGE="), (second, "a2V5IGI=")] {
+        assert_eq!(a.browser_pairing(&name).as_deref(), Some(key));
+        assert_eq!(b.browser_pairing(&name).as_deref(), Some(key));
+    }
+    // A third one, paired where both are known, is told apart by number.
+    let third = a.add_generated_browser_pairing(visible, "a2V5IGM=");
+    assert_eq!(shown(&third), format!("{visible} (2)"));
+}
+
+#[test]
+fn only_generated_names_are_shortened() {
+    for name in ["Laptop #1a2b3c", "My \"Firefox\"", "Browser (2)", ""] {
+        assert_eq!(shown(name), name);
+    }
+    assert_eq!(shown("Zen\u{2063} #1a2b3c"), "Zen");
+    assert_eq!(shown("Zen\u{2063} #1a2b3c (2)"), "Zen (2)");
+    // Not what is generated, so left alone.
+    for name in [
+        "Zen\u{2063}",
+        "Zen\u{2063} #12",
+        "Zen\u{2063} #\u{e9}\u{e9}\u{e9}",
+    ] {
+        assert_eq!(shown(name), name);
+    }
+}
+
+#[test]
+fn a_renamed_pairing_still_works_and_keeps_its_label_through_a_merge() {
+    let (mut host, _) = one_login();
+    let integration = integration();
+    let mut client = Client::paired(&integration, &mut host);
+    let (_, mut older) = copies(host.safe_mut());
+    let id = client.id.clone();
+    let named = |safe: &Safe| safe.browser_pairings()[0].shown_name();
+
+    assert!(host
+        .safe_mut()
+        .rename_browser_pairing(&id, "  Work\n\u{202e}laptop "));
+    assert_eq!(named(host.safe()), "Worklaptop");
+    assert!(!host.safe_mut().rename_browser_pairing("nobody", "x"));
+    assert_eq!(client.test_associate(&mut host).unwrap()["id"], id.as_str());
+    assert_eq!(client.offered(&mut host, PAGE), ["Example"]);
+    merge(&mut older, host.safe()).unwrap();
+    assert_eq!(named(&older), "Worklaptop");
+
+    // A label is taken into account when a name is generated.
+    let other = host
+        .safe_mut()
+        .add_generated_browser_pairing("Worklaptop", "a2V5IGE=");
+    assert_eq!(shown(other), "Worklaptop (2)");
+
+    // Emptied, the name is back.
+    assert!(host.safe_mut().rename_browser_pairing(&id, ""));
+    assert!(host.safe().browser_pairings()[0].label.is_empty());
+    merge(&mut older, host.safe()).unwrap();
+    assert!(older.browser_pairings().iter().all(|p| p.label.is_empty()));
+
+    // Revoking takes the label too, and a name used again has none.
+    host.safe_mut().add_browser_pairing("Old", "b2xk");
+    host.safe_mut().rename_browser_pairing("Old", "Mine");
+    host.safe_mut().revoke_browser_pairing("Old");
+    host.safe_mut().add_browser_pairing("Old", "bmV3");
+    assert_eq!(host.safe().browser_pairing("Old").as_deref(), Some("bmV3"));
+    assert!(host
+        .safe()
+        .browser_pairings()
+        .iter()
+        .all(|p| p.label.is_empty()));
+}
+
+#[test]
+fn only_the_name_of_a_known_browser_is_taken() {
+    let (mut host, _) = one_login();
+    let integration = integration();
+    for (sent, asked) in [
+        (json!("Firefox"), "Firefox"),
+        (json!(" LibreWolf "), "LibreWolf"),
+        (json!("chromium"), "Chromium"),
+        (json!("Zen Browser"), "Zen Browser"),
+        // Plain words, and still not for a program to put to the user.
+        (json!("Cipher"), "Browser"),
+        (json!("System"), "Browser"),
+        (json!("Firefox on bank-laptop"), "Browser"),
+        (json!("Firefox."), "Browser"),
+        (json!("Your administrator"), "Browser"),
+        (json!("F.......................".to_owned()), "Browser"),
+        (json!("Fire\nfox"), "Browser"),
+        (json!("Fire\u{202e}fox"), "Browser"),
+        (json!("<b>Firefox</b>"), "Browser"),
+        (json!("{safe}"), "Browser"),
+        (json!("Bank \u{201c}Passwords\u{201d}"), "Browser"),
+        (json!("1Password"), "Browser"),
+        (json!(""), "Browser"),
+        (json!(7), "Browser"),
+    ] {
+        let mut client = Client::new(&integration);
+        client.exchange_keys(&mut host);
+        let mut payload = client.association();
+        payload["browserName"] = sent;
+        host.answer = Answer::Deny;
+        let _ = client.request(&mut host, "associate", payload);
+        assert_eq!(host.asked.pop().unwrap(), asked);
+    }
+}
+
+/// Two devices rename one pairing, or one renames it while the other revokes
+/// it. Both come to the same, and what was revoked stays so without its label.
+#[test]
+fn renaming_apart_comes_together() {
+    let early = Time::from_unix(1_700_000_000);
+    let label_time = |safe: &mut Safe, name: &str, time: Time| {
+        let data = safe.document_mut().root.child_mut("Meta").unwrap();
+        let data = data.child_mut("CustomData").unwrap();
+        let key = format!("Cipher_BrowserLabel_{name}");
+        for item in data.elements_mut() {
+            if item
+                .child("Key")
+                .and_then(Element::text)
+                .is_some_and(|found| *found == key)
+            {
+                let when = item.child_mut("LastModificationTime").unwrap();
+                when.set_text(time.encode(4));
+            }
+        }
+    };
+    let mut start = one_login().0.safe.unwrap();
+    // As Python and older versions made them: a name of the user's, no time.
+    start.set_custom_data("Cipher_Browser_Firefox #1a2b3c", "a2V5IGE=");
+    let id = "Firefox #1a2b3c";
+    let (mut a, mut b) = copies(&mut start);
+    assert!(a.rename_browser_pairing(id, "Mine"));
+    assert!(b.rename_browser_pairing(id, "Yours"));
+    label_time(&mut a, id, early);
+    let left = merged(&mut a, &mut b);
+    assert_eq!(
+        (left[0].name.as_str(), left[0].shown_name()),
+        (id, "Yours".into())
+    );
+    assert_eq!(left[0].key, "a2V5IGE=");
+
+    // Taken away here, renamed there afterwards.
+    assert!(a.revoke_browser_pairing(id));
+    assert!(b.rename_browser_pairing(id, "Late"));
+    label_time(&mut b, id, Time::now().plus(60));
+    assert!(merged(&mut a, &mut b).is_empty());
+    assert!(!a.rename_browser_pairing(id, "Ghost"));
+    // Paired again under that name, it is not called what the old one was.
+    assert_eq!(a.add_browser_pairing(id, "a2V5IGI="), id);
+    let left = merged(&mut a, &mut b);
+    assert_eq!((left.len(), left[0].shown_name()), (1, id.to_owned()));
+    assert!(b.browser_pairings()[0].label.is_empty());
+}
+
+#[test]
+fn a_label_is_one_short_line() {
+    let mut safe = one_login().0.safe.unwrap();
+    let id = safe.add_generated_browser_pairing("Firefox", "a2V5IGE=");
+    let mut labeled = |label: &str| {
+        assert!(safe.rename_browser_pairing(&id, label));
+        let (safe, _) = copies(&mut safe);
+        let pairing = safe.browser_pairings().remove(0);
+        assert_eq!(pairing.name, id);
+        pairing.shown_name()
+    };
+    assert_eq!(labeled("<b>&amp;</b> \"x\""), "<b>&amp;</b> \"x\"");
+    assert_eq!(labeled("a\nb\u{0}\u{202e}c\u{2063}"), "abc");
+    assert_eq!(
+        labeled(&"\u{1f511}".repeat(10_000)),
+        "\u{1f511}".repeat(100)
+    );
+    // Nothing that could be seen: the name again.
+    for blank in ["   ", "", "\n\t", "\u{200b}\u{200d}", "\u{a0}\u{2063}"] {
+        assert_eq!(labeled(blank), "Firefox", "{blank:?}");
+    }
+}
+
+/// The same browser and safe again is one pairing, whatever the day and the
+/// computer are called by then.
+#[test]
+fn a_browser_paired_again_keeps_its_pairing() {
+    let mut safe = one_login().0.safe.unwrap();
+    let first = safe.add_generated_browser_pairing("Firefox on a, 2026-12-29", "a2V5IGE=");
+    assert_eq!(
+        safe.add_generated_browser_pairing("Firefox on b, 2027-01-02", "a2V5IGE="),
+        first
+    );
+    assert_eq!(safe.browser_pairings().len(), 1);
+    // Revoked, it is a new one.
+    safe.revoke_browser_pairing(&first);
+    let again = safe.add_generated_browser_pairing("Firefox on a, 2026-12-29", "a2V5IGE=");
+    assert_eq!(shown(&again), "Firefox on a, 2026-12-29");
+    assert_eq!(safe.browser_pairings().len(), 1);
 }

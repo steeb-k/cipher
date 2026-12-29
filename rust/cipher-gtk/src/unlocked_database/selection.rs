@@ -140,8 +140,9 @@ impl UnlockedDatabase {
                 .recycle_bin
                 .is_some_and(|bin| snapshot.is_inside(id, bin))
         };
-        let mixed =
-            selected.iter().any(|id| permanent(*id)) && selected.iter().any(|id| !permanent(*id));
+        // Anything that goes for good is asked about, on its own too. Python
+        // asks only about a mix, and does not look below the bin's own items.
+        let for_good = selected.iter().any(|id| permanent(*id));
 
         // Entries first, so that each is recycled on its own, as in Python.
         let mut elements: Vec<(Uuid, Uuid, bool)> = selected
@@ -172,10 +173,15 @@ impl UnlockedDatabase {
             page.delete_elements(elements.clone());
             page.clear_selection();
         };
-        if !mixed {
+        if !for_good {
             delete();
             return;
         }
+        self.ask_to_delete_for_good(delete);
+    }
+
+    /// Runs `delete` once the user agrees that there is no way back.
+    pub(super) fn ask_to_delete_for_good(&self, delete: impl Fn() + 'static) {
         let dialog = adw::AlertDialog::new(
             Some(&gettext("Warning")),
             Some(&gettext(
@@ -185,6 +191,8 @@ impl UnlockedDatabase {
         dialog.add_response("cancel", &gettext("_Cancel"));
         dialog.add_response("delete", &gettext("_Delete"));
         dialog.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
+        dialog.set_default_response(Some("cancel"));
+        dialog.set_close_response("cancel");
         dialog.connect_response(Some("delete"), move |_, _| delete());
         dialog.present(Some(self));
     }

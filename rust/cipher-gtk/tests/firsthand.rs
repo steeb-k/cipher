@@ -61,6 +61,8 @@ const TESTS: &[Test] = &[
     ("delete_or_move_the_group_one_is_in", leave_the_group),
     ("paste_into_a_group_that_is_cut", paste_into_cut),
     ("deleting_for_good_can_still_be_declined", declined_deletion),
+    ("deep_in_the_bin", deep_in_the_bin),
+    ("groups_and_the_bin_itself_for_good", bin_itself),
     ("a_message_with_a_button_comes_first", button_comes_first),
     ("opening_what_is_in_an_entry", opening_with_a_program),
     ("conflicted_copies", conflicted_copies),
@@ -1341,6 +1343,122 @@ fn declined_deletion(app: &adw::Application) {
         item(&database, "Inner").parent,
         Some(item(&database, "Outer").id)
     );
+}
+
+/// What is two levels down in the recycle bin goes for good like the rest of
+/// it, so it is asked about, alone or with things from outside.
+fn deep_in_the_bin(app: &adw::Application) {
+    settings::set_save_automatically(true);
+    let path = safe_in("deepbin", |safe, root| {
+        let outer = safe.add_group(root, "Outer", None, "").unwrap();
+        let middle = safe.add_group(outer, "Middle", None, "").unwrap();
+        safe.add_entry(middle, "Deep", "", "1").unwrap();
+        safe.add_group(middle, "Below", None, "").unwrap();
+        safe.add_entry(root, "Loose", "", "2").unwrap();
+        safe.trash(outer).unwrap();
+    });
+    let (window, database) = open(app, &path);
+    let root = database.current_group();
+    let middle = item(&database, "Middle").id;
+    let there = |title: &str| has_item(&database, title);
+    for (chosen, with_loose) in [
+        ("Deep", false),
+        ("Below", false),
+        ("Deep", true),
+        ("Below", true),
+    ] {
+        database.browse(root);
+        database.set_selection_mode(true);
+        if with_loose {
+            select(&database, "Loose");
+        }
+        database.browse(middle);
+        select(&database, chosen);
+        button_tip(&database, "Delete Selection").emit_clicked();
+        spin(200);
+        respond(&window, "cancel");
+        settle(&database);
+        assert!(there(chosen) && there("Loose"), "{chosen}: deleted unasked");
+        database.set_selection_mode(false);
+    }
+
+    database.set_selection_mode(true);
+    select(&database, "Deep");
+    select(&database, "Below");
+    button_tip(&database, "Delete Selection").emit_clicked();
+    spin(200);
+    respond(&window, "delete");
+    settle(&database);
+    assert!(!there("Deep") && !there("Below"));
+    assert!(there("Middle") && there("Loose"));
+}
+
+/// The bin as a whole, a group in it by its own menu, and a safe without one.
+fn bin_itself(app: &adw::Application) {
+    settings::set_save_automatically(true);
+    let path = safe_in("wholebin", |safe, root| {
+        let group = safe.add_group(root, "Group", None, "").unwrap();
+        safe.add_entry(group, "Inside", "", "1").unwrap();
+        safe.add_entry(root, "Loose", "", "2").unwrap();
+    });
+    let (window, database) = open(app, &path);
+    let root = database.current_group();
+    // No bin yet: nothing goes for good, so nothing is asked.
+    assert!(database.snapshot().recycle_bin.is_none());
+    database.set_selection_mode(true);
+    select(&database, "Group");
+    button_tip(&database, "Delete Selection").emit_clicked();
+    settle(&database);
+    assert!(window.visible_dialog().is_none());
+    let bin = database.snapshot().recycle_bin.expect("a bin");
+    let group = item(&database, "Group").id;
+    assert!(database.snapshot().is_inside(group, bin));
+    database.set_selection_mode(false);
+
+    // The group's own "Delete".
+    database.open_element(group);
+    wait_until("the page", || database.open_id() == Some(group));
+    settle(&database);
+    activate(&window, "win.element.delete");
+    respond(&window, "cancel");
+    settle(&database);
+    assert!(has_item(&database, "Group") && has_item(&database, "Inside"));
+    // Escape and Enter are no as well.
+    activate(&window, "win.element.delete");
+    let asked: adw::AlertDialog = dialog(&window);
+    assert_eq!(asked.default_response().as_deref(), Some("cancel"));
+    asked.close();
+    spin(400);
+    assert!(has_item(&database, "Group"));
+    // Locked under the question: gone, and nothing is deleted.
+    activate(&window, "win.element.delete");
+    let asked: adw::AlertDialog = dialog(&window);
+    activate(&window, "win.db.lock");
+    wait_until("the lock", || window.view() == View::UnlockDatabase);
+    assert!(window.visible_dialog().is_none());
+    asked.emit_by_name_with_details::<()>(
+        "response",
+        glib::Quark::from_str("delete"),
+        &[&"delete"],
+    );
+    drop(database);
+    let database = unlock(&window, PASSWORD);
+    assert!(has_item(&database, "Group") && has_item(&database, "Inside"));
+
+    // The bin with all that is in it.
+    database.browse(root);
+    database.set_selection_mode(true);
+    let bin_title = database.snapshot().get(bin).unwrap().title.clone();
+    select(&database, &bin_title);
+    button_tip(&database, "Delete Selection").emit_clicked();
+    respond(&window, "cancel");
+    settle(&database);
+    assert!(has_item(&database, "Inside"));
+    button_tip(&database, "Delete Selection").emit_clicked();
+    respond(&window, "delete");
+    settle(&database);
+    assert!(!has_item(&database, "Group") && !has_item(&database, "Inside"));
+    assert!(has_item(&database, "Loose"));
 }
 
 /// Toasts wait for each other for five seconds each.

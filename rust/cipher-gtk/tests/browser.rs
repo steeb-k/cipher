@@ -18,13 +18,15 @@ use std::time::{Duration, Instant};
 
 use adw::prelude::*;
 use browser_support::{integration, Client};
-use cipher_core::browser::{native_frame, NativeFramer, SocketFramer};
+use cipher_core::browser::{
+    native_frame, shown_pairing_name, NativeFramer, SocketFramer, MAX_WAITING_PAIRINGS,
+};
 use cipher_core::Credentials;
 use cipher_gtk::browser::native_host::{self, Installation, Target};
-use cipher_gtk::browser::{server, service};
+use cipher_gtk::browser::{naming, server, service};
 use cipher_gtk::config_manager as settings;
 use cipher_gtk::safe::{KeyChange, KeyChanges};
-use cipher_gtk::settings_dialog::{SettingsDialog, PAIRED_BROWSERS};
+use cipher_gtk::settings_dialog::{SettingsDialog, PAIRED_BROWSERS, RENAME_DIALOG};
 use cipher_gtk::widgets::window::{View, Window};
 use common::*;
 use serde_json::{json, Value};
@@ -39,6 +41,22 @@ const TESTS: &[Test] = &[
     ),
     ("too_many_and_too_slow_clients", many_clients),
     ("pairing_and_requests", pairing_and_requests),
+    (
+        "several_browsers_at_once_are_asked_about_in_turn",
+        several_at_once,
+    ),
+    (
+        "no_key_or_click_under_way_answers_a_question",
+        not_answered_by_accident,
+    ),
+    ("a_program_that_keeps_asking_is_refused", nagging),
+    (
+        "a_question_names_its_safe_as_it_is",
+        question_of_an_odd_safe,
+    ),
+    ("a_question_over_other_dialogs", question_over_dialogs),
+    ("a_question_to_a_hidden_window", question_when_hidden),
+    ("closing_with_questions_waiting", closing_with_questions),
     ("clients_that_never_send_keys_are_dropped", idle_clients),
     ("the_icon_of_a_saved_login", saved_login_icon),
     ("a_question_ends_with_its_browser", question_and_disconnect),
@@ -51,6 +69,7 @@ const TESTS: &[Test] = &[
     ("new_safes_differ", new_safes_differ),
     ("paired_browsers_are_listed_and_revoked", revoke),
     ("the_extension_through_the_proxy", extension),
+    ("the_extension_over_time", extension_over_time),
     // Last, since the application has ended after it.
     ("quitting_with_a_browser_at_work", quitting),
 ];
@@ -96,6 +115,7 @@ fn proxy_path() -> PathBuf {
 /// Integration on, until the settings are reset.
 fn switch_on() {
     service::set_installation(Some(installation()));
+    service::set_quiet_time(None);
     settings::set_browser_integration(true);
     wait_until("the server", service::is_running);
 }
@@ -210,7 +230,7 @@ impl Browser {
     fn pair(&mut self, window: &Window) -> String {
         let nonce = self.ask_to_pair();
         question(window);
-        respond(window, "allow");
+        respond(window, "connect");
         let reply = self.finish("associate", nonce).expect("paired");
         reply["id"].as_str().unwrap().to_owned()
     }
@@ -412,7 +432,7 @@ fn two_safes(app: &adw::Application) {
     bring_forward(app, &window_a);
     browser.receive("database-unlocked");
     assert_eq!(served(&mut browser), hash_a);
-    respond(&window_b, "allow");
+    respond(&window_b, "connect");
     let reply = browser.finish("associate", nonce).expect("paired");
     assert_eq!(reply["hash"], hash_b.as_str());
     assert_eq!(pairings(&path_a).len(), 1);
@@ -576,18 +596,20 @@ fn pairing_and_requests(app: &adw::Application) {
     let key = browser.client.id_key.clone();
     let test = browser.request("test-associate", json!({"id": "Browser", "key": key}));
     assert!(test.is_err(), "not paired yet");
-    // And nobody else gets a second question up.
     let mut other = Browser::with_keys();
-    let second = other.ask_to_pair();
-    let denied = other.finish("associate", second).unwrap_err();
-    assert_eq!(denied["errorCode"], "6");
-    assert_eq!(window.visible_dialog().unwrap(), asked);
-    respond(&window, "allow");
+    let body = asked.body();
+    let stem = path.file_stem().unwrap().to_str().unwrap();
+    assert!(
+        body.starts_with(&format!("A browser wants to connect to the safe “{stem}”.")),
+        "{body}"
+    );
+    respond(&window, "connect");
     let id = browser.finish("associate", nonce).expect("paired")["id"]
         .as_str()
         .unwrap()
         .to_owned();
     assert_eq!(pairings(&path), [id.as_str()]);
+    assert_eq!(shown_pairing_name(&id), naming::name_for(None));
     no_question(&window);
 
     let reply = browser.logins(&id).unwrap();
@@ -605,7 +627,7 @@ fn pairing_and_requests(app: &adw::Application) {
     // Denying.
     let nonce = other.ask_to_pair();
     question(&window);
-    respond(&window, "deny");
+    respond(&window, "cancel");
     assert_eq!(
         other.finish("associate", nonce).unwrap_err()["errorCode"],
         "6"
@@ -622,6 +644,415 @@ fn pairing_and_requests(app: &adw::Application) {
     let _database = unlock(&window, PASSWORD);
     other.receive("database-unlocked");
     assert!(browser.logins(&id).is_ok());
+}
+
+/// Each is asked about by itself and needs its own yes; more than a few are
+/// turned away.
+fn several_at_once(app: &adw::Application) {
+    let path = a_safe("several");
+    switch_on();
+    let (window, _database) = open(app, &path);
+    let mut browsers: Vec<Browser> = (0..MAX_WAITING_PAIRINGS)
+        .map(|_| Browser::with_keys())
+        .collect();
+    let nonces: Vec<[u8; 24]> = browsers.iter_mut().map(Browser::ask_to_pair).collect();
+    let first = question(&window);
+    assert!(!first.is_response_enabled("connect"));
+    let mut late = Browser::with_keys();
+    let nonce = late.ask_to_pair();
+    assert_eq!(
+        late.finish("associate", nonce).unwrap_err()["errorCode"],
+        "6"
+    );
+    assert_eq!(window.visible_dialog().unwrap(), first);
+
+    // Connections are read on threads of their own, so which came first is
+    // for them to say.
+    let answered = |browsers: &mut Vec<Browser>| {
+        let mut replies = Vec::new();
+        for (at, browser) in browsers.iter_mut().enumerate() {
+            browser.read();
+            if browser.received.iter().any(|m| m["action"] == "associate") {
+                replies.push(at);
+            }
+        }
+        replies
+    };
+    respond(&window, "connect");
+    wait_until("the first answer", || !answered(&mut browsers).is_empty());
+    let next = || {
+        wait_until("the next question", || {
+            window
+                .visible_dialog()
+                .and_downcast::<adw::AlertDialog>()
+                .is_some_and(|dialog| {
+                    dialog != first && dialog.widget_name() == service::PAIRING_DIALOG
+                })
+        });
+        question(&window)
+    };
+    let second = next();
+    // Not at once, where the last button was.
+    assert!(!second.is_response_enabled("connect"));
+    spin(1500);
+    assert!(second.is_response_enabled("connect"));
+    assert_eq!(answered(&mut browsers).len(), 1, "answered unasked");
+    assert_eq!(pairings(&path).len(), 1);
+
+    // Closing it, as Escape does, says no to that one only.
+    second.close();
+    wait_until("the refusal", || answered(&mut browsers).len() == 2);
+    wait_until("the third question", || {
+        window
+            .visible_dialog()
+            .and_downcast::<adw::AlertDialog>()
+            .is_some_and(|dialog| {
+                dialog != second && dialog.widget_name() == service::PAIRING_DIALOG
+            })
+    });
+    spin(1500);
+    respond(&window, "connect");
+    wait_until("the third answer", || answered(&mut browsers).len() == 3);
+
+    // The one that still waits goes away, and its question with it.
+    let waiting = (0..browsers.len())
+        .find(|at| !answered(&mut browsers).contains(at))
+        .unwrap();
+    drop(browsers.remove(waiting));
+    no_question(&window);
+    let mut replies = Vec::new();
+    for (at, browser) in browsers.iter_mut().enumerate() {
+        let nonce = nonces[at + usize::from(at >= waiting)];
+        replies.push(browser.finish("associate", nonce));
+    }
+    assert_eq!(replies.iter().filter(|reply| reply.is_ok()).count(), 2);
+    let names = pairings(&path);
+    let mut shown: Vec<String> = names.iter().map(|name| shown_pairing_name(name)).collect();
+    shown.sort();
+    let name = naming::name_for(None);
+    assert_eq!(shown, [name.clone(), format!("{name} (2)")]);
+
+    // Locking with some waiting asks about none of them afterwards.
+    let (mut one, mut two) = (Browser::with_keys(), Browser::with_keys());
+    let nonce_one = one.ask_to_pair();
+    let asked = question(&window);
+    let nonce_two = two.ask_to_pair();
+    spin(200);
+    activate(&window, "win.db.lock");
+    wait_until("the lock", || window.view() == View::UnlockDatabase);
+    if window.visible_dialog().is_some() {
+        asked.close();
+    }
+    let ended = |browser: &mut Browser| {
+        browser.read();
+        browser.received.iter().any(|m| m["action"] == "associate")
+    };
+    wait_until("both refusals", || ended(&mut one) && ended(&mut two));
+    assert!(one.finish("associate", nonce_one).is_err());
+    assert!(two.finish("associate", nonce_two).is_err());
+    assert!(window.visible_dialog().is_none());
+    assert_eq!(pairings(&path), names);
+}
+
+fn associated(browser: &mut Browser) -> bool {
+    browser.read();
+    browser.received.iter().any(|m| m["action"] == "associate")
+}
+
+/// The question comes up while the user is typing or clicking: whatever arrives
+/// in the first second is not a yes, by keyboard least of all. Neither is the
+/// click that brings the window forward later.
+fn not_answered_by_accident(app: &adw::Application) {
+    let path = a_safe("accident");
+    switch_on();
+    let (window, _database) = open(app, &path);
+    for keys in [
+        &["-k", "space"][..],
+        &["-k", "Return"],
+        &["-k", "Tab", "-k", "space"],
+        &["-k", "Tab", "-k", "Return"],
+        &["-M", "shift", "-k", "Tab", "-m", "shift", "-k", "space"],
+        &["-k", "Right", "-k", "Return"],
+        &["-M", "alt", "-k", "c", "-m", "alt"],
+        &["-M", "alt", "-k", "o", "-m", "alt"],
+        &["pass word y\tC\n"],
+    ] {
+        service::set_quiet_time(None);
+        let mut browser = Browser::with_keys();
+        let nonce = browser.ask_to_pair();
+        let asked = question(&window);
+        assert!(!asked.is_response_enabled("connect"));
+        keyboard(keys);
+        if window.visible_dialog().is_some() {
+            asked.close();
+        }
+        assert!(browser.finish("associate", nonce).is_err(), "{keys:?}");
+        no_question(&window);
+    }
+    // Enter is no at any time.
+    service::set_quiet_time(None);
+    let mut browser = Browser::with_keys();
+    let nonce = browser.ask_to_pair();
+    let asked = question(&window);
+    wait_until("the button", || asked.is_response_enabled("connect"));
+    // The focus comes back to the window: held back again.
+    let held = std::rc::Rc::new(std::cell::Cell::new(0));
+    let count = held.clone();
+    let handler = window.connect_is_active_notify(move |window| {
+        if window.is_active() && !asked.is_response_enabled("connect") {
+            count.set(count.get() + 1);
+        }
+    });
+    keyboard(&["-s", "1500", "-k", "Return"]);
+    window.disconnect(handler);
+    assert!(held.get() > 0, "a click that focuses the window counts");
+    assert!(browser.finish("associate", nonce).is_err());
+    assert!(pairings(&path).is_empty());
+
+    // Whoever means it can, also without a mouse.
+    let nonce = browser.ask_to_pair();
+    question(&window);
+    keyboard(&["-s", "1800", "-k", "Tab", "-s", "100", "-k", "space"]);
+    browser.finish("associate", nonce).expect("paired");
+}
+
+/// Refused, a program asks again at once, on the same connection or a new one,
+/// or goes away and comes back.
+fn nagging(app: &adw::Application) {
+    let path = a_safe("nagging");
+    switch_on();
+    service::set_quiet_time(Some(Duration::from_secs(3)));
+    let (window, _database) = open(app, &path);
+    let mut browser = Browser::with_keys();
+    let nonce = browser.ask_to_pair();
+    question(&window);
+    respond(&window, "cancel");
+    assert!(browser.finish("associate", nonce).is_err());
+    let mut gone = Browser::with_keys();
+    gone.ask_to_pair();
+    let withdrawn = question(&window);
+    let mut waiting = Browser::with_keys();
+    let waits = waiting.ask_to_pair();
+    spin(200);
+    drop(gone);
+    wait_until("the next question", || {
+        window
+            .visible_dialog()
+            .is_some_and(|dialog| &dialog != withdrawn.upcast_ref::<adw::Dialog>())
+    });
+    question(&window);
+    let mut behind = Browser::with_keys();
+    let behind_waits = behind.ask_to_pair();
+    spin(200);
+    assert!(!toasted(&window, QUIET));
+    respond(&window, "cancel");
+    assert!(waiting.finish("associate", waits).is_err());
+    // That was the third, so the one behind it is not asked about anymore.
+    assert!(behind.finish("associate", behind_waits).is_err());
+    assert!(toasted(&window, QUIET));
+    for _ in 0..20 {
+        let mut again = Browser::with_keys();
+        let nonce = again.ask_to_pair();
+        assert_eq!(
+            again.finish("associate", nonce).unwrap_err()["errorCode"],
+            "6"
+        );
+        assert!(window.visible_dialog().is_none(), "asked all the same");
+    }
+    // It does not last.
+    spin(3000);
+    let id = browser.pair(&window);
+    // And who is paired was never kept out.
+    assert!(browser.logins(&id).is_ok());
+    // A yes makes the count start over.
+    for _ in 0..2 {
+        let mut other = Browser::with_keys();
+        let nonce = other.ask_to_pair();
+        question(&window);
+        respond(&window, "cancel");
+        assert!(other.finish("associate", nonce).is_err());
+    }
+    Browser::with_keys().pair(&window);
+    let mut other = Browser::with_keys();
+    let nonce = other.ask_to_pair();
+    question(&window);
+    respond(&window, "cancel");
+    assert!(other.finish("associate", nonce).is_err());
+    Browser::with_keys().pair(&window);
+    // Switching off and on forgives.
+    service::set_quiet_time(None);
+}
+
+const QUIET: &str =
+    "Too many requests to connect a browser. New ones are refused for a while. Try again later.";
+
+/// A file may be named anything.
+fn question_of_an_odd_safe(app: &adw::Application) {
+    let plain = a_safe("odd");
+    let long = "x".repeat(200);
+    for (name, shown) in [
+        ("<b>Bank<b> &amp; {browser}", "<b>Bank<b> &amp; {browser}"),
+        ("new\nline \u{202e}back", "newline back"),
+        ("a.b", "a.b"),
+        (long.as_str(), &long[..100]),
+    ] {
+        let path = plain.with_file_name(format!("{name}.kdbx"));
+        std::fs::copy(&plain, &path).unwrap();
+        switch_on();
+        let (window, _database) = open(app, &path);
+        let mut browser = Browser::with_keys();
+        let mut payload = browser.client.association();
+        payload["browserName"] = "Firefox".into();
+        let nonce = browser.start("associate", payload);
+        let asked = question(&window);
+        let body = asked.body();
+        assert!(!asked.is_body_use_markup() && !asked.is_heading_use_markup());
+        assert!(
+            body.starts_with(&format!(
+                "Firefox wants to connect to the safe “{shown}”. It will"
+            )),
+            "{body}"
+        );
+        assert!(labels(&asked).iter().any(|label| *label == body));
+        respond(&window, "connect");
+        browser.finish("associate", nonce).expect("paired");
+        assert_eq!(pairings(&path).len(), 1);
+
+        // A label is shown as it is too.
+        let (settings, list) = settings_list(&window);
+        list.set_expanded(true);
+        spin(300);
+        for label in ["<b>Mine</b> &amp;", "  ", "a\nb\u{202e}c", &long] {
+            rename(&window, &list, label);
+        }
+        let shown = &long[..100];
+        wait_until("the label", || labels(&list).iter().any(|l| l == shown));
+        rename(&window, &list, "<b>Mine</b> &amp;");
+        wait_until("the label", || {
+            labels(&list).iter().any(|l| l == "<b>Mine</b> &amp;")
+        });
+        let titles: Vec<gtk::Label> = all(&list);
+        let title = titles.iter().find(|l| l.label() == "<b>Mine</b> &amp;");
+        assert!(!title.unwrap().uses_markup());
+        settings.force_close();
+        reset(app);
+    }
+}
+
+fn rename(window: &Window, list: &adw::ExpanderRow, to: &str) {
+    button_tip(list, "Rename").emit_clicked();
+    wait_until("the question", || {
+        window
+            .visible_dialog()
+            .is_some_and(|dialog| dialog.widget_name() == RENAME_DIALOG)
+    });
+    let question: adw::AlertDialog = dialog(window);
+    all::<adw::EntryRow>(&question)[0].set_text(to);
+    respond(window, "rename");
+}
+
+/// It comes up over whatever dialog is open and leaves that as it was.
+fn question_over_dialogs(app: &adw::Application) {
+    let path = a_safe("over");
+    switch_on();
+    settings::set_save_automatically(false);
+    let (window, database) = open(app, &path);
+    let settings = settings_of(&window);
+    let mut browser = Browser::with_keys();
+    let id = browser.pair(&window);
+    assert_eq!(window.visible_dialog(), Some(settings.clone().upcast()));
+    settings.force_close();
+    assert!(browser.logins(&id).is_ok());
+
+    // Over the question whether to save. The answer to one is not taken for
+    // one to the other.
+    let example = item(&database, "Example").id;
+    database.apply(move |safe| safe.set_username(example, "bob"));
+    settle(&database);
+    window.close();
+    wait_until("the question to save", || window.visible_dialog().is_some());
+    let save = window.visible_dialog().unwrap();
+    let mut other = Browser::with_keys();
+    let nonce = other.ask_to_pair();
+    question(&window);
+    respond(&window, "cancel");
+    assert!(other.finish("associate", nonce).is_err());
+    assert_eq!(window.visible_dialog(), Some(save.clone()));
+    assert!(window.is_visible());
+    save.force_close();
+    assert_eq!(pairings(&path), [id]);
+}
+
+/// A window in the tray is brought back with the question; nobody is paired
+/// out of sight.
+fn question_when_hidden(app: &adw::Application) {
+    let path = a_safe("hidden");
+    switch_on();
+    let (window, _database) = open(app, &path);
+    window.set_visible(false);
+    spin(200);
+    let mut browser = Browser::with_keys();
+    let nonce = browser.ask_to_pair();
+    let asked = question(&window);
+    assert!(window.is_visible() && !asked.is_response_enabled("connect"));
+    // Hidden again, with the question still open.
+    window.set_visible(false);
+    spin(2500);
+    assert!(!associated(&mut browser));
+    assert!(pairings(&path).is_empty());
+    window.present();
+    spin(200);
+    assert!(!asked.is_response_enabled("connect"), "came back enabled");
+    respond(&window, "connect");
+    browser.finish("associate", nonce).expect("paired");
+}
+
+/// More questions come up behind the first; none of them may take the place of
+/// closing, nor leave its browser waiting for good.
+fn closing_with_questions(app: &adw::Application) {
+    let path = a_safe("closing");
+    switch_on();
+    settings::set_run_in_background(false);
+    let (window, database) = open(app, &path);
+    let mut browsers: Vec<Browser> = (0..MAX_WAITING_PAIRINGS)
+        .map(|_| Browser::with_keys())
+        .collect();
+    let nonces: Vec<_> = browsers.iter_mut().map(Browser::ask_to_pair).collect();
+    question(&window);
+    spin(200);
+    let example = item(&database, "Example").id;
+    database.apply(move |safe| safe.set_username(example, "bob"));
+    let weak = window.downgrade();
+    window.close_for_quit();
+    // Some more while the safe is being saved.
+    let mut late = Browser::with_keys();
+    late.ask_to_pair();
+    drop((window, database));
+    wait_until("the window to close", || {
+        weak.upgrade().is_none_or(|window| !window.is_visible())
+    });
+    for (browser, nonce) in browsers.iter_mut().zip(nonces) {
+        assert!(browser.finish("associate", nonce).is_err());
+    }
+    wait_until("the last refusal", || associated(&mut late));
+    assert!(pairings(&path).is_empty());
+    assert_eq!(
+        read_file(&path, |safe| safe
+            .entry(example)
+            .unwrap()
+            .username()
+            .map(|name| name.to_string())),
+        Some("bob".to_owned())
+    );
+
+    // Destroyed under the question, without closing it.
+    let (window, _database) = open(app, &path);
+    let mut browser = Browser::with_keys();
+    let nonce = browser.ask_to_pair();
+    question(&window);
+    window.destroy();
+    drop((window, _database));
+    assert!(browser.finish("associate", nonce).is_err());
 }
 
 fn idle_clients(app: &adw::Application) {
@@ -645,7 +1076,7 @@ fn idle_clients(app: &adw::Application) {
     let nonce = keyed.ask_to_pair();
     question(&window);
     spin(2500);
-    respond(&window, "allow");
+    respond(&window, "connect");
     keyed.finish("associate", nonce).expect("paired");
     // Saying things is not exchanging keys.
     let mut chatty = Browser::connect();
@@ -734,7 +1165,8 @@ fn pairing_not_saved(app: &adw::Application) {
     question(&window);
     drop(database.session().lock());
     wait_until("the lock", || database.session().is_locked());
-    respond(&window, "allow");
+    // The question goes with it: it could no longer be answered.
+    no_question(&window);
     assert!(browser.finish("associate", nonce).is_err());
     assert!(pairings(&path).is_empty());
     reset(app);
@@ -747,7 +1179,7 @@ fn pairing_not_saved(app: &adw::Application) {
     set_mode(&directory, 0o500);
     let nonce = browser.ask_to_pair();
     question(&window);
-    respond(&window, "allow");
+    respond(&window, "connect");
     let reply = browser.finish("associate", nonce);
     set_mode(&directory, 0o700);
     assert!(reply.is_err(), "{reply:?}");
@@ -777,7 +1209,7 @@ fn meanwhile(app: &adw::Application) {
     wait_until("the lock", || window.view() == View::UnlockDatabase);
     browser.receive("database-locked");
     if window.visible_dialog().is_some() {
-        question.emit_by_name::<()>("response", &[&"allow"]);
+        question.emit_by_name::<()>("response", &[&"connect"]);
         question.force_close();
     }
     assert!(asking.finish("associate", nonce).is_err());
@@ -811,7 +1243,7 @@ fn meanwhile(app: &adw::Application) {
     }));
     assert!(matches!(changed, Some(Ok(()))), "{changed:?}");
     assert!(browser.logins(&id).is_ok());
-    respond(&window, "allow");
+    respond(&window, "connect");
     let reply = asking.finish("associate", nonce).expect("paired");
     let second = reply["id"].as_str().unwrap().to_owned();
     let names = |password: &str| -> Vec<String> {
@@ -835,19 +1267,20 @@ fn meanwhile(app: &adw::Application) {
     );
     drop(elsewhere);
     let listed = || labels(&list);
-    assert!(listed().contains(&id) && listed().contains(&second));
+    let (first, other) = (shown_pairing_name(&id), shown_pairing_name(&second));
+    assert!(listed().contains(&first) && listed().contains(&other));
     wait_until("the merge", || {
         run(session.read(|safe| safe.browser_pairings().len())) == Some(1)
     });
     assert_eq!(browser.logins(&id).unwrap_err()["errorCode"], "10");
     assert!(asking.logins(&second).is_ok());
-    wait_until("the list", || !listed().contains(&id));
-    assert!(listed().contains(&second));
+    wait_until("the list", || !listed().contains(&first));
+    assert!(listed().contains(&other));
     settings.force_close();
 }
 
-/// A pairing needs a name, and what the user gave up is not written because a
-/// browser asks for something.
+/// Closing the question is a no, and what the user gave up is not written
+/// because a browser asks for something.
 fn refused_to_write(app: &adw::Application) {
     let path = a_safe("refused");
     switch_on();
@@ -855,8 +1288,12 @@ fn refused_to_write(app: &adw::Application) {
     let mut browser = Browser::with_keys();
     let nonce = browser.ask_to_pair();
     let asked = question(&window);
-    all::<adw::EntryRow>(&asked)[0].set_text("  ");
-    respond(&window, "allow");
+    assert!(
+        all::<adw::EntryRow>(&asked).is_empty(),
+        "nothing to fill in"
+    );
+    assert_eq!(asked.default_response().as_deref(), Some("cancel"));
+    asked.close();
     assert!(browser.finish("associate", nonce).is_err());
     assert!(pairings(&path).is_empty());
     no_question(&window);
@@ -1026,6 +1463,22 @@ fn revoke(app: &adw::Application) {
     list.set_expanded(true);
     spin(300);
     shoot("paired-browsers");
+    let name = shown_pairing_name(&id);
+    assert!(labels(&list).contains(&name));
+    let rename = |to: &str| rename(&window, &list, to);
+    rename("Work laptop");
+    wait_until("the label", || {
+        labels(&list).contains(&"Work laptop".to_owned())
+    });
+    // The browser knows the pairing as before.
+    assert_eq!(pairings(&path), [id.as_str()]);
+    let key = browser.client.id_key.clone();
+    assert!(browser
+        .request("test-associate", json!({"id": id, "key": key}))
+        .is_ok());
+    assert!(browser.logins(&id).is_ok());
+    rename("");
+    wait_until("the name", || labels(&list).contains(&name));
     button_tip(&list, "Revoke Access").emit_clicked();
     wait_until("the revocation", || pairings(&path).is_empty());
     wait_until("the list", || {
@@ -1035,9 +1488,8 @@ fn revoke(app: &adw::Application) {
     settings.force_close();
 }
 
-/// The extension's `client.js` and `keepass.js` in Node, with the proxy between
-/// them and the application, as between a browser and the application.
-fn extension(app: &adw::Application) {
+/// The sources of the extension, if this machine has them and Node.
+fn extension_sources() -> Option<PathBuf> {
     let core = Path::new(env!("CARGO_MANIFEST_DIR")).join("../cipher-core");
     let extension = std::env::var_os("CIPHER_BRIDGE_DIR").map_or_else(
         || {
@@ -1053,69 +1505,213 @@ fn extension(app: &adw::Application) {
     );
     if !extension.is_dir() || Command::new("node").arg("--version").output().is_err() {
         println!("    skipped: needs Node and the extension's sources");
-        return;
+        return None;
     }
+    Some(extension)
+}
+
+/// The extension's `client.js` and `keepass.js` in Node, with the proxy between
+/// them and the application, as between a browser and the application.
+struct Bridge {
+    proxy: std::process::Child,
+    node: std::process::Child,
+    to_node: std::sync::Arc<std::sync::Mutex<std::process::ChildStdin>>,
+    /// Ends with whether the script did, and what keeps the proxy's input open.
+    requests: std::thread::JoinHandle<(bool, std::process::ChildStdin)>,
+    replies: std::thread::JoinHandle<()>,
+    steps: std::sync::mpsc::Receiver<String>,
+}
+
+impl Bridge {
+    fn start(extension: &Path, mode: &str) -> Self {
+        let script =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../cipher-core/tests/browser_extension.js");
+        let mut proxy = Command::new(proxy_path())
+            .env("CIPHER_BROWSER_SOCKET", service::socket_path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("the proxy");
+        let mut node = Command::new("node")
+            .arg(script)
+            .arg(extension)
+            .arg(mode)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("node");
+        let mut to_proxy = proxy.stdin.take().unwrap();
+        let from_node = node.stdout.take().unwrap();
+        let (step, steps) = std::sync::mpsc::channel();
+        let requests = std::thread::spawn(move || {
+            for line in BufReader::new(from_node).lines() {
+                let line = line.unwrap();
+                if line == r#"{"done":true}"# {
+                    return (true, to_proxy);
+                }
+                if line.starts_with(r#"{"step""#) {
+                    let line: Value = serde_json::from_str(&line).unwrap();
+                    let _ = step.send(line["step"].as_str().unwrap().to_owned());
+                    continue;
+                }
+                let frame = native_frame(line.as_bytes()).unwrap();
+                to_proxy.write_all(&frame).unwrap();
+                to_proxy.flush().unwrap();
+            }
+            (false, to_proxy)
+        });
+        let to_node = std::sync::Arc::new(std::sync::Mutex::new(node.stdin.take().unwrap()));
+        let writer = to_node.clone();
+        let mut from_proxy = proxy.stdout.take().unwrap();
+        let replies = std::thread::spawn(move || {
+            let mut framer = NativeFramer::default();
+            let mut buffer = [0; 4096];
+            while let Ok(length @ 1..) = from_proxy.read(&mut buffer) {
+                for message in framer.push(&buffer[..length]).unwrap() {
+                    let mut to_node = writer.lock().unwrap();
+                    // Node may have finished.
+                    let _ = to_node.write_all(&message).and_then(|()| writeln!(to_node));
+                }
+            }
+        });
+        Self {
+            proxy,
+            node,
+            to_node,
+            requests,
+            replies,
+            steps,
+        }
+    }
+
+    /// Do what the script waits for.
+    #[track_caller]
+    fn step(&self, name: &str, act: impl FnOnce()) {
+        let mut asked = None;
+        wait_until(name, || {
+            assert!(
+                !self.requests.is_finished(),
+                "the script ended before {name}"
+            );
+            asked = self.steps.try_recv().ok();
+            asked.is_some()
+        });
+        assert_eq!(asked.as_deref(), Some(name));
+        act();
+        writeln!(self.to_node.lock().unwrap(), "{}", json!({"step": name})).unwrap();
+    }
+
+    /// Wait for the end of the script. The application ends the connection
+    /// then, and the proxy goes with it, although the browser's side stays
+    /// open.
+    fn finish(self) {
+        let Self {
+            mut proxy,
+            mut node,
+            requests,
+            replies,
+            ..
+        } = self;
+        wait_until("the extension to finish", || requests.is_finished());
+        let (done, to_proxy) = requests.join().unwrap();
+        assert!(done, "the extension's script failed");
+        assert!(node.wait().unwrap().success());
+        settings::set_browser_integration(false);
+        wait_until("the proxy to end", || proxy.try_wait().unwrap().is_some());
+        replies.join().unwrap();
+        drop(to_proxy);
+    }
+}
+
+/// What this extension calls itself; an older Cipher Bridge does not say.
+fn says_firefox(extension: &Path) -> Option<&'static str> {
+    std::fs::read_to_string(extension.join("background/keepass.js"))
+        .unwrap()
+        .contains("browserName")
+        .then_some("Firefox")
+}
+
+fn extension(app: &adw::Application) {
+    let Some(extension) = extension_sources() else {
+        return;
+    };
     let path = a_safe("extension");
     switch_on();
     settings::set_generator_length(16);
     let (window, database) = open(app, &path);
+    let bridge = Bridge::start(&extension, "live");
 
-    let mut proxy = Command::new(proxy_path())
-        .env("CIPHER_BROWSER_SOCKET", service::socket_path())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("the proxy");
-    let mut node = Command::new("node")
-        .arg(core.join("tests/browser_extension.js"))
-        .arg(extension)
-        .arg("live")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("node");
-
-    let mut to_proxy = proxy.stdin.take().unwrap();
-    let from_node = node.stdout.take().unwrap();
-    let requests = std::thread::spawn(move || {
-        for line in BufReader::new(from_node).lines() {
-            let line = line.unwrap();
-            if line == r#"{"done":true}"# {
-                return (true, to_proxy);
-            }
-            let frame = native_frame(line.as_bytes()).unwrap();
-            to_proxy.write_all(&frame).unwrap();
-            to_proxy.flush().unwrap();
-        }
-        (false, to_proxy)
-    });
-    let mut to_node = node.stdin.take().unwrap();
-    let mut from_proxy = proxy.stdout.take().unwrap();
-    let replies = std::thread::spawn(move || {
-        let mut framer = NativeFramer::default();
-        let mut buffer = [0; 4096];
-        while let Ok(length @ 1..) = from_proxy.read(&mut buffer) {
-            for message in framer.push(&buffer[..length]).unwrap() {
-                // Node may have finished.
-                let _ = to_node.write_all(&message).and_then(|()| writeln!(to_node));
-            }
-        }
-    });
-
-    question(&window);
-    respond(&window, "allow");
-    wait_until("the extension to finish", || requests.is_finished());
-    let (done, to_proxy) = requests.join().unwrap();
-    assert!(done, "the extension's script failed");
-    assert!(node.wait().unwrap().success());
-    // Its last request locked the safe.
+    let browser = says_firefox(&extension);
+    let body = question(&window).body();
+    assert!(body.starts_with(browser.unwrap_or("A browser")), "{body}");
+    respond(&window, "connect");
+    // Its last request locks the safe.
     wait_until("the lock", || database.session().is_locked());
+    let paired = pairings(&path);
+    assert_eq!(paired.len(), 1);
+    assert_eq!(shown_pairing_name(&paired[0]), naming::name_for(browser));
+    println!(
+        "    the extension at {}, browser {browser:?}",
+        extension.display()
+    );
     assert_eq!(entry_titles(&path).len(), 2);
+    bridge.finish();
+}
 
-    // The application ends the connection; the proxy goes with it, although
-    // the browser's side stays open.
-    settings::set_browser_integration(false);
-    wait_until("the proxy to end", || proxy.try_wait().unwrap().is_some());
-    replies.join().unwrap();
-    drop(to_proxy);
+fn extension_over_time(app: &adw::Application) {
+    let Some(extension) = extension_sources() else {
+        return;
+    };
+    let path = a_safe("life");
+    let second = safe_in("life-second", |safe, root| {
+        let id = safe
+            .add_entry(root, "Second", "carol", "of the second")
+            .unwrap();
+        safe.set_url(id, "https://example.com").unwrap();
+    });
+    switch_on();
+    let (window, _database) = open(app, &path);
+    let bridge = Bridge::start(&extension, "life");
+    question(&window);
+    respond(&window, "connect");
+    bridge.step("lock", || {
+        activate(&window, "win.db.lock");
+        wait_until("the lock", || window.view() == View::UnlockDatabase);
+    });
+    bridge.step("unlock", || drop(unlock(&window, PASSWORD)));
+    bridge.step("rename", || {
+        let (settings, list) = settings_list(&window);
+        list.set_expanded(true);
+        spin(300);
+        rename(&window, &list, "Mine");
+        wait_until("the label", || labels(&list).contains(&"Mine".to_owned()));
+        settings.force_close();
+    });
+    let mut other = None;
+    bridge.step("second safe", || other = Some(open(app, &second)));
+    let (other, _second) = other.unwrap();
+    let body = question(&other).body();
+    assert!(
+        window.visible_dialog().is_none(),
+        "asked about the wrong one"
+    );
+    assert!(body.contains("the safe “safe”"), "{body}");
+    respond(&other, "connect");
+    bridge.step("first safe", || bring_forward(app, &window));
+    assert_eq!((pairings(&path).len(), pairings(&second).len()), (1, 1));
+    bridge.step("revoke", || {
+        let (settings, list) = settings_list(&window);
+        list.set_expanded(true);
+        spin(300);
+        button_tip(&list, "Revoke Access").emit_clicked();
+        wait_until("the revocation", || pairings(&path).is_empty());
+        settings.force_close();
+    });
+    question(&window);
+    respond(&window, "connect");
+    bridge.finish();
+    assert_eq!((pairings(&path).len(), pairings(&second).len()), (1, 1));
+    // The label went with the pairing it was for.
+    let shown = read_file(&path, |safe| safe.browser_pairings()[0].shown_name());
+    assert_eq!(shown, naming::name_for(says_firefox(&extension)));
 }

@@ -3,12 +3,12 @@
 //! keeping the server told of the open safes and their state, and the
 //! questions to the user.
 
-use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use adw::prelude::*;
 use cipher_core::browser::{PairingRequest, Signal};
@@ -17,6 +17,7 @@ use gettextrs::gettext;
 use gtk::{gio, glib};
 
 use super::host::Frontend;
+use super::naming;
 use super::native_host::{self, Installation};
 use super::server::{self, Answer, Server};
 use crate::config;
@@ -27,6 +28,16 @@ use crate::widgets::window::Window;
 pub const PAIRING_DIALOG: &str = "browser-pairing";
 /// How long a connection waits for the main loop to take up a lock.
 const LOCK_WAIT: Duration = Duration::from_secs(2);
+/// How long Connect is off once a question comes up or its window gets the
+/// focus. Any program can have one come up under the pointer or in the middle
+/// of a word, and a click or key meant for something else must not answer it.
+const CONNECT_DELAY: Duration = Duration::from_millis(1000);
+/// This many questions that ended without a yes within [`REFUSED_WITHIN`], and
+/// the user is left alone for a while. By reconnecting, a program could
+/// otherwise ask until they give in.
+const MAX_REFUSED: usize = 3;
+const REFUSED_WITHIN: Duration = Duration::from_secs(600);
+const QUIET_TIME: Duration = Duration::from_secs(600);
 
 /// What the connection threads read.
 #[derive(Default)]
@@ -52,10 +63,35 @@ struct Running {
     served: RefCell<Option<SafeHandle>>,
 }
 
+/// A browser whose question has not been put to the user yet.
+struct Waiting {
+    number: u64,
+    safe: SafeHandle,
+    request: PairingRequest,
+    answer: Answer,
+}
+
+/// The question whose dialog is up.
+struct Shown {
+    number: u64,
+    safe: SafeHandle,
+    dialog: adw::AlertDialog,
+}
+
+#[derive(Default)]
+struct Questions {
+    waiting: VecDeque<Waiting>,
+    shown: Option<Shown>,
+    /// When the latest ones ended without a yes.
+    refused: VecDeque<Instant>,
+    /// Until when nothing is asked.
+    quiet_until: Option<Instant>,
+}
+
 thread_local! {
     static RUNNING: RefCell<Option<Running>> = const { RefCell::new(None) };
-    static DIALOGS: RefCell<BTreeMap<u64, adw::AlertDialog>> =
-        const { RefCell::new(BTreeMap::new()) };
+    static QUESTIONS: RefCell<Questions> = RefCell::default();
+    static QUIET: Cell<Duration> = const { Cell::new(QUIET_TIME) };
     static WATCHED: RefCell<Vec<glib::WeakRef<SafeSession>>> = const { RefCell::new(Vec::new()) };
     /// Why the server is not running although the setting asks for it.
     static FAILURE: RefCell<Option<String>> = const { RefCell::new(None) };
@@ -176,10 +212,45 @@ pub fn stop() {
     FAILURE.set(None);
     let running = RUNNING.with(RefCell::take);
     drop(running);
-    let dialogs = DIALOGS.with(RefCell::take);
-    for dialog in dialogs.into_values() {
+    // What was waiting is dropped, which says no.
+    let questions = QUESTIONS.with(RefCell::take);
+    if let Some(shown) = questions.shown {
+        shown.dialog.force_close();
+    }
+}
+
+/// For tests, which do not wait ten minutes. Also forgets what was refused.
+pub fn set_quiet_time(time: Option<Duration>) {
+    QUIET.set(time.unwrap_or(QUIET_TIME));
+    QUESTIONS.with_borrow_mut(|questions| {
+        questions.refused.clear();
+        questions.quiet_until = None;
+    });
+}
+
+/// Say no to whoever asks about one of the safes that `about` names: it is
+/// locked, or its window is about to close, which an open dialog would prevent.
+fn refuse_about(about: impl Fn(&SafeHandle) -> bool) {
+    let (refused, dialog) = QUESTIONS.with_borrow_mut(|questions| {
+        let (refused, waiting): (Vec<_>, _) = std::mem::take(&mut questions.waiting)
+            .into_iter()
+            .partition(|waiting| about(&waiting.safe));
+        questions.waiting = waiting.into();
+        let shown = questions.shown.as_ref();
+        let dialog = shown.filter(|shown| about(&shown.safe));
+        (refused, dialog.map(|shown| shown.dialog.clone()))
+    });
+    // Dropping them says no.
+    drop(refused);
+    if let Some(dialog) = dialog {
         dialog.force_close();
     }
+}
+
+/// The window of this safe is about to close.
+pub fn refuse_questions(session: &SafeSession) {
+    let handle = session.handle();
+    refuse_about(|safe| safe.is(&handle));
 }
 
 /// The settings that browsers are told of or that serve them.
@@ -231,6 +302,12 @@ pub fn refresh() {
     for session in &safes {
         watch(session);
     }
+    let unlocked: Vec<SafeHandle> = safes
+        .iter()
+        .filter(|session| !session.is_locked())
+        .map(SafeSession::handle)
+        .collect();
+    refuse_about(|safe| !unlocked.iter().any(|open| open.is(safe)));
     let served = safes
         .iter()
         .find(|session| !session.is_locked())
@@ -287,61 +364,204 @@ fn window_of(app: &adw::Application, handle: &SafeHandle) -> Option<Window> {
     })
 }
 
-fn show_pairing(number: u64, safe: &SafeHandle, request: &PairingRequest, answer: Answer) {
-    // Switched off or closed since it was asked for: dropping the answer says
-    // no.
+/// Whether `safe` is in this window, and unlocked.
+fn is_open_in(window: &Window, safe: &SafeHandle) -> bool {
+    window
+        .unlocked_safe()
+        .and_then(|safe| safe.session())
+        .is_some_and(|session| session.handle().is(safe) && !session.is_locked())
+}
+
+/// The name a safe is known by to its user.
+fn safe_name(window: &Window) -> Option<String> {
+    let path = window.unlocked_safe()?.path();
+    Some(cipher_core::browser::pairing_label(
+        &path.file_stem()?.to_string_lossy(),
+    ))
+}
+
+/// Put up the next question, if none is up.
+fn show_next_question() {
+    loop {
+        let next = QUESTIONS.with_borrow_mut(|questions| {
+            // One whose window went away without closing it counts no longer.
+            let up = questions
+                .shown
+                .as_ref()
+                .is_some_and(|shown| shown.dialog.root().is_some());
+            if up {
+                return None;
+            }
+            questions.shown = None;
+            questions.waiting.pop_front()
+        });
+        let Some(waiting) = next else {
+            return;
+        };
+        if show_pairing(waiting) {
+            return;
+        }
+    }
+}
+
+/// Keep Connect off for [`CONNECT_DELAY`] from when the dialog comes up, and
+/// again from each time its window gets the focus: a click that brings the
+/// window forward may land on the button.
+fn hold_connect_back(dialog: &adw::AlertDialog, window: &Window) {
+    let pending = Rc::new(Cell::new(None::<glib::SourceId>));
+    let weak = dialog.downgrade();
+    let hold = move || {
+        let Some(dialog) = weak.upgrade() else {
+            return;
+        };
+        if let Some(id) = pending.take() {
+            id.remove();
+        }
+        dialog.set_response_enabled("connect", false);
+        let (weak, fired) = (dialog.downgrade(), pending.clone());
+        pending.set(Some(glib::timeout_add_local_once(
+            CONNECT_DELAY,
+            move || {
+                fired.take();
+                if let Some(dialog) = weak.upgrade() {
+                    dialog.set_response_enabled("connect", true);
+                }
+            },
+        )));
+    };
+    dialog.set_response_enabled("connect", false);
+    let mapped = hold.clone();
+    dialog.connect_map(move |_| mapped());
+    let handler = window.connect_is_active_notify(move |window| {
+        if window.is_active() {
+            hold();
+        }
+    });
+    let handler = Cell::new(Some(handler));
+    let window = window.downgrade();
+    dialog.connect_closed(move |_| {
+        if let (Some(window), Some(handler)) = (window.upgrade(), handler.take()) {
+            window.disconnect(handler);
+        }
+    });
+}
+
+/// A question ended without a yes. After too many of them, whoever still waits
+/// is refused, and so is whoever asks in the time that follows.
+fn count_refusal(window: &Window) {
+    let now = Instant::now();
+    let refused = QUESTIONS.with_borrow_mut(|questions| {
+        questions.refused.push_back(now);
+        questions
+            .refused
+            .retain(|then| now.duration_since(*then) < REFUSED_WITHIN);
+        if questions.refused.len() < MAX_REFUSED {
+            return None;
+        }
+        questions.refused.clear();
+        questions.quiet_until = Some(now + QUIET.get());
+        Some(std::mem::take(&mut questions.waiting))
+    });
+    if let Some(refused) = refused {
+        log::warn!("Too many requests to pair a browser; refusing them for a while");
+        drop(refused);
+        window.send_notification(&gettext(
+            "Too many requests to connect a browser. New ones are refused for a while. Try again later.",
+        ));
+    }
+}
+
+/// `false` if there is nothing to ask anymore: browsers are not served, or the
+/// safe is not unlocked. Dropping the answer then says no.
+fn show_pairing(waiting: Waiting) -> bool {
+    let Waiting {
+        number,
+        safe,
+        request,
+        answer,
+    } = waiting;
     let Some(window) = is_running()
         .then(application)
         .flatten()
-        .and_then(|app| window_of(&app, safe))
+        .and_then(|app| window_of(&app, &safe))
     else {
-        return;
+        return false;
     };
-    let suggested = if request.suggested_name == "Browser" {
-        gettext("Browser")
-    } else {
-        request.suggested_name.clone()
+    let Some(safe_name) = safe_name(&window).filter(|_| is_open_in(&window, &safe)) else {
+        return false;
     };
-    let entry = adw::EntryRow::builder().title(gettext("Name")).build();
-    entry.set_text(&suggested);
-    let list = gtk::ListBox::new();
-    list.set_selection_mode(gtk::SelectionMode::None);
-    list.add_css_class("boxed-list");
-    list.append(&entry);
-    let dialog = adw::AlertDialog::new(
-        Some(&gettext("Allow Browser Access?")),
-        Some(&gettext(
-            "A browser extension is asking to read passwords from this safe. Only allow this if you started the request yourself.",
-        )),
-    );
+    let body = match &request.browser {
+        // Translators: {browser} is a name such as "Firefox", {safe} that of
+        // the safe.
+        Some(browser) => gettext(
+            "{browser} wants to connect to the safe “{safe}”. It will be able to read passwords from it. Only connect if you started this yourself.",
+        )
+        .replace("{browser}", browser),
+        None => gettext(
+            "A browser wants to connect to the safe “{safe}”. It will be able to read passwords from it. Only connect if you started this yourself.",
+        ),
+    }
+    // Last, since a file may be named anything.
+    .replace("{safe}", &safe_name);
+    let dialog = adw::AlertDialog::new(Some(&gettext("Connect Browser?")), Some(&body));
     dialog.set_widget_name(PAIRING_DIALOG);
-    dialog.set_extra_child(Some(&list));
-    dialog.add_response("deny", &gettext("Deny"));
-    dialog.add_response("allow", &gettext("Allow"));
-    dialog.set_response_appearance("allow", adw::ResponseAppearance::Suggested);
-    dialog.set_default_response(Some("deny"));
-    dialog.set_close_response("deny");
+    dialog.add_response("cancel", &gettext("_Cancel"));
+    dialog.add_response("connect", &gettext("Connect"));
+    dialog.set_response_appearance("connect", adw::ResponseAppearance::Suggested);
+    dialog.set_default_response(Some("cancel"));
+    dialog.set_close_response("cancel");
+    hold_connect_back(&dialog, &window);
 
     // Taken by whichever comes first; dropped unused, it says no.
     let answer = Rc::new(RefCell::new(Some(answer)));
     let given = answer.clone();
+    let browser = request.browser.clone();
+    let accepted = Rc::new(Cell::new(false));
+    let accept = accepted.clone();
     dialog.connect_response(None, move |_, response| {
         if let Some(answer) = given.borrow_mut().take() {
-            let name = entry.text().trim().to_owned();
-            answer.give((response == "allow" && !name.is_empty()).then_some(name));
+            accept.set(response == "connect");
+            answer.give((response == "connect").then(|| naming::name_for(browser.as_deref())));
         }
     });
+    let (weak, asked) = (window.downgrade(), safe.clone());
     dialog.connect_closed(move |_| {
         // A button closes the dialog before it says which it was, so give
         // that a moment before taking the closing for an answer.
-        let answer = answer.clone();
-        glib::idle_add_local_once(move || drop(answer.borrow_mut().take()));
-        DIALOGS.with(|d| d.borrow_mut().remove(&number));
+        let (answer, accepted) = (answer.clone(), accepted.clone());
+        let (weak, asked) = (weak.clone(), asked.clone());
+        glib::idle_add_local_once(move || {
+            drop(answer.borrow_mut().take());
+            let was_shown = QUESTIONS.with_borrow_mut(|questions| {
+                if accepted.get() {
+                    questions.refused.clear();
+                }
+                let shown = &mut questions.shown;
+                shown.take_if(|shown| shown.number == number).is_some()
+            });
+            if !was_shown {
+                return;
+            }
+            // Not one that ended because the safe was locked or its window
+            // closed. One whose browser went away does count.
+            let window = weak.upgrade().filter(|window| is_open_in(window, &asked));
+            if let Some(window) = window.filter(|_| !accepted.get()) {
+                count_refusal(&window);
+            }
+            show_next_question();
+        });
     });
-    DIALOGS.with(|d| d.borrow_mut().insert(number, dialog.clone()));
+    QUESTIONS.with_borrow_mut(|questions| {
+        questions.shown = Some(Shown {
+            number,
+            safe,
+            dialog: dialog.clone(),
+        });
+    });
     // The request comes from another application.
     window.present();
     dialog.present(Some(&window));
+    true
 }
 
 impl Frontend for Shared {
@@ -393,12 +613,42 @@ impl Frontend for Shared {
 
     fn ask_pairing(&self, number: u64, safe: &SafeHandle, request: PairingRequest, answer: Answer) {
         let safe = safe.clone();
-        on_main_loop(move || show_pairing(number, &safe, &request, answer));
+        on_main_loop(move || {
+            let waiting = Waiting {
+                number,
+                safe,
+                request,
+                answer,
+            };
+            let refused = QUESTIONS.with_borrow_mut(|questions| {
+                if questions
+                    .quiet_until
+                    .is_some_and(|end| Instant::now() < end)
+                {
+                    return Some(waiting);
+                }
+                questions.waiting.push_back(waiting);
+                None
+            });
+            if refused.is_some() {
+                log::info!("Refused to pair a browser without asking");
+                return;
+            }
+            show_next_question();
+        });
     }
 
     fn withdraw_pairing(&self, number: u64) {
         on_main_loop(move || {
-            let dialog = DIALOGS.with(|d| d.borrow_mut().remove(&number));
+            let dialog = QUESTIONS.with_borrow_mut(|questions| {
+                questions.waiting.retain(|waiting| waiting.number != number);
+                questions
+                    .shown
+                    .as_ref()
+                    .filter(|shown| shown.number == number)
+                    .map(|shown| shown.dialog.clone())
+            });
+            // Closing it brings up the next one.
             if let Some(dialog) = dialog {
                 dialog.force_close();
             }

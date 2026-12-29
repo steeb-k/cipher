@@ -58,7 +58,7 @@ def request(action, **payload):
 old_key = crypto.b64encode(bytes(PrivateKey.generate().public_key))
 assert request("test-associate", id="Py \"old\"", key=old_key)["errorCode"] == "8"
 paired = request("associate", key=crypto.b64encode(bytes(secret.public_key)), idKey=id_key)
-assert paired["success"] == "true" and paired["id"] == "Browser (2)", paired
+assert paired["success"] == "true" and paired["id"].startswith("Browser (2)\u2063 #"), paired
 assert request("test-associate", id=paired["id"], key=id_key)["id"] == paired["id"]
 found = request("get-logins", url="https://example.com/", keys=[{"id": paired["id"], "key": id_key}])
 assert found["entries"][0]["password"] == "secret", found
@@ -166,7 +166,10 @@ fn python_and_this_crate_understand_each_other() {
     assert!(host.safe_mut().revoke_browser_pairing("Browser"));
     std::fs::write(&path, host.safe_mut().serialize(KdfSeed::Keep).unwrap()).unwrap();
     let after = store("read");
-    assert_eq!(after["list"], serde_json::json!({"Browser (2)": id_key}));
+    let list = after["list"].as_object().unwrap();
+    assert_eq!(list.len(), 1);
+    assert!(list.keys().all(|name| name.starts_with("Browser (2)")));
+    assert_eq!(list.values().next().unwrap(), &serde_json::json!(id_key));
     assert!(after["revoked"].is_null());
 
     std::fs::remove_dir_all(&directory).unwrap();
