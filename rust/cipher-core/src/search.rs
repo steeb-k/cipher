@@ -40,18 +40,21 @@ pub enum ListItem {
     Entry(Uuid),
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct SearchOptions {
-    /// Whether what is in the recycle bin is found, as it is in Python.
+    /// Whether what is in the recycle bin is found, as it always is in Python.
+    /// Off unless asked for, so that nobody takes a deleted entry for a live
+    /// one.
     pub include_recycled: bool,
 }
 
-impl Default for SearchOptions {
-    fn default() -> Self {
-        Self {
-            include_recycled: true,
-        }
-    }
+/// What a search found, with what was deleted kept apart.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SearchResults {
+    pub found: Vec<ListItem>,
+    /// The matches in the recycle bin, at any depth, to be shown only if the
+    /// user asks. The bin itself is in neither list.
+    pub deleted: Vec<ListItem>,
 }
 
 /// Letters without their case and accents first, so that "Éclair" sorts among
@@ -161,7 +164,8 @@ impl Safe {
 
     /// The groups and entries anywhere below the root group that match
     /// `query`, by name, notes and, for entries, URL, user name and tags.
-    /// Case does not count. An empty query matches everything.
+    /// Case does not count. An empty query matches everything. The recycle bin
+    /// and what is in it are left out unless `options` says otherwise.
     pub fn search(&self, query: &str, order: SortOrder, options: SearchOptions) -> Vec<ListItem> {
         let query = query.to_lowercase();
         let root = self.root_uuid();
@@ -185,5 +189,25 @@ impl Safe {
             .filter_map(entry_row)
             .collect();
         ordered(groups, entries, order)
+    }
+
+    /// [`search`](Self::search) in one go for what is live and for what is in
+    /// the recycle bin, each in `order`.
+    pub fn search_with_deleted(&self, query: &str, order: SortOrder) -> SearchResults {
+        let everything = SearchOptions {
+            include_recycled: true,
+        };
+        let recycled = self.recycled_ids();
+        let bin = self.recycle_bin();
+        let mut results = SearchResults::default();
+        for item in self.search(query, order, everything) {
+            let (ListItem::Group(id) | ListItem::Entry(id)) = item;
+            if !recycled.contains(&id) {
+                results.found.push(item);
+            } else if Some(id) != bin {
+                results.deleted.push(item);
+            }
+        }
+        results
     }
 }

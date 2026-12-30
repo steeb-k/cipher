@@ -1113,12 +1113,10 @@ impl SafeSession {
         })
     }
 
+    /// Of what is not deleted: a password that only the recycle bin still has is
+    /// not one in use, and does not make another a reused one.
     pub fn audit(&self) -> impl Future<Output = Option<Audit>> {
-        self.read(|safe| {
-            safe.audit(AuditOptions {
-                include_recycled: true,
-            })
-        })
+        self.read(|safe| safe.audit(AuditOptions::default()))
     }
 
     pub fn details(&self) -> impl Future<Output = Option<SafeDetails>> {
@@ -1143,13 +1141,10 @@ impl SafeSession {
         async move { done.await.flatten() }
     }
 
-    /// The passwords to look up in the breach service, as they are now.
+    /// The passwords to look up in the breach service, as they are now, without
+    /// those of deleted entries.
     pub fn breach_check(&self) -> impl Future<Output = Option<BreachCheck>> {
-        self.read(|safe| {
-            safe.breach_check(AuditOptions {
-                include_recycled: true,
-            })
-        })
+        self.read(|safe| safe.breach_check(AuditOptions::default()))
     }
 
     /// Save, to the file or else to a recovery copy, and forget the safe.

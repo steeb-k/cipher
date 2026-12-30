@@ -167,6 +167,13 @@ async function longLife() {
         .map((entry) => entry.password).sort();
     const ring = async () => plain(await run('return keepass.keyRing'));
 
+    // Up to 0.9.12 only a restart of the browser gets it to ask again.
+    const forget = async () => {
+        if (!fs.readFileSync(path.join(extension, 'background/keepass.js'), 'utf8').includes('browserName')) {
+            await run('keepass.associated = { value: false, hash: null }');
+        }
+    };
+
     await run(`keepass.generateNewKeyPair(); ${connect}`);
     assert.strictEqual(await associate(), associated);
     assert.deepStrictEqual(await passwords(), ['secret']);
@@ -193,6 +200,20 @@ async function longLife() {
         await run('return await keepass.addCredentials(tab, [ "bob", "saved", url ])'), 'created');
     assert.deepStrictEqual(await passwords(), ['saved', 'secret']);
 
+    // What the browser still offers is deleted in the application, and then
+    // updated here, with the password that the site has just been given.
+    const offered = plain(await run('return await keepass.retrieveCredentials(tab, [ url, url ])'));
+    context.uuid = offered.find((entry) => entry.login === 'bob').uuid;
+    await step('delete bob');
+    assert.deepStrictEqual(await passwords(), ['secret']);
+    const updated = await run('return await keepass.updateCredentials(tab, [ uuid, "bob", "saved", url ])');
+    // Up to 0.9.12 it is said to be updated.
+    const knows = fs.readFileSync(path.join(extension, 'background/keepass.js'), 'utf8').includes('savedAsNew');
+    assert.strictEqual(updated, knows ? 'created' : 'updated');
+    const now = plain(await run('return await keepass.retrieveCredentials(tab, [ url, url ])'));
+    assert.deepStrictEqual(now.map((entry) => entry.password).sort(), ['saved', 'secret']);
+    assert(now.every((entry) => entry.uuid !== context.uuid));
+
     await step('second safe');
     assert.strictEqual(await test(), false);
     assert.deepStrictEqual(await passwords(), []);
@@ -213,15 +234,27 @@ async function longLife() {
     assert(errors.length > 0, 'nothing was said');
     assert.deepStrictEqual(await passwords(), []);
     const before = (await ring())[first];
-    if (!fs.readFileSync(path.join(extension, 'background/keepass.js'), 'utf8').includes('browserName')) {
-        // Up to 0.9.12 only a restart of the browser gets it to ask again.
-        await run('keepass.associated = { value: false, hash: null }');
-    }
+    await forget();
     assert.strictEqual(await associate(), associated);
     assert.deepStrictEqual(await passwords(), ['saved', 'secret']);
     keys = await ring();
     assert.notStrictEqual(keys[first].key, before?.key);
     assert.strictEqual(Object.keys(keys).length, 2);
+
+    // Refused without a question. Every version ends the request with an error,
+    // and can ask again when the application does.
+    await step('refuse');
+    assert.strictEqual(await test(), false);
+    await forget();
+    errors.length = 0;
+    const says = await run('return AssociatedAction.REFUSED_FOR_NOW');
+    assert.strictEqual(await associate(), says ?? await run('return AssociatedAction.NOT_ASSOCIATED'));
+    assert.strictEqual(errors.at(-1), says ? 'errorMessageTooManyRequests' : 'errorMessageAssociate');
+    assert.strictEqual(await run('return keepass.isAssociating'), false);
+    await step('ask again');
+    await forget();
+    assert.strictEqual(await associate(), associated);
+    assert.deepStrictEqual(await passwords(), ['saved', 'secret']);
 
     process.stdout.write(JSON.stringify({ done: true }) + '\n');
     process.exit(0);

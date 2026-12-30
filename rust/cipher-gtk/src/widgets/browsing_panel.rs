@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! `gsecrets/widgets/browsing_panel.py`. What is listed is decided by
 //! `crate::element`.
+use adw::prelude::BinExt;
 use adw::subclass::prelude::*;
 use cipher_core::Uuid;
+use gettextrs::ngettext;
 use gtk::prelude::*;
 use gtk::{gio, glib};
 
@@ -30,6 +32,8 @@ mod imp {
 
         pub store: std::cell::OnceCell<gio::ListStore>,
         pub selection: std::cell::OnceCell<Selection>,
+        /// Below the results, offers the deleted matches of a search.
+        pub deleted_button: std::cell::OnceCell<gtk::Button>,
     }
 
     #[glib::object_subclass]
@@ -72,6 +76,26 @@ mod imp {
                     database.element_activated(&element);
                 }
             });
+            // The template has no place for a row below the list.
+            let button = super::deleted_button();
+            let panel = self.obj().downgrade();
+            button.connect_clicked(move |_| {
+                let database = panel.upgrade().and_then(|panel| {
+                    panel
+                        .ancestor(UnlockedDatabase::static_type())
+                        .and_downcast::<UnlockedDatabase>()
+                });
+                if let Some(database) = database {
+                    database.show_deleted_matches();
+                }
+            });
+            let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            self.obj().set_child(None::<&gtk::Widget>);
+            self._stack.set_vexpand(true);
+            column.append(&*self._stack);
+            column.append(&button);
+            self.obj().set_child(Some(&column));
+            self.deleted_button.set(button).expect("constructed once");
             self.store.set(store).expect("constructed once");
             self.selection.set(selection).expect("constructed once");
         }
@@ -150,6 +174,26 @@ fn factory(panel: &BrowsingPanel) -> gtk::SignalListItemFactory {
     factory
 }
 
+/// Hidden until a search leaves something out.
+fn deleted_button() -> gtk::Button {
+    let label = gtk::Label::builder()
+        .use_underline(true)
+        .wrap(true)
+        .justify(gtk::Justification::Center)
+        .build();
+    let button = gtk::Button::builder()
+        .child(&label)
+        .visible(false)
+        .margin_top(6)
+        .margin_bottom(6)
+        .margin_start(6)
+        .margin_end(6)
+        .build();
+    button.add_css_class("flat");
+    label.set_mnemonic_widget(Some(&button));
+    button
+}
+
 const FOLLOWED: &str = "cipher-followed";
 
 /// Refreshes `row` when the element it shows changes.
@@ -196,6 +240,57 @@ impl BrowsingPanel {
             .clone()
     }
 
+    /// Says that `count` deleted items match the search and are not listed,
+    /// with a way to list them; nothing if there is none.
+    pub fn offer_deleted(&self, count: usize) {
+        let Some(button) = self.imp().deleted_button.get() else {
+            return;
+        };
+        button.set_visible(count > 0);
+        if count == 0 {
+            return;
+        }
+        let count = u32::try_from(count).unwrap_or(u32::MAX);
+        let text = ngettext(
+            "{count} deleted item matches. _Show it",
+            "{count} deleted items match. _Show them",
+            count,
+        )
+        .replace("{count}", &count.to_string());
+        if let Some(label) = button.child().and_downcast::<gtk::Label>() {
+            label.set_label(&text);
+        }
+    }
+
+    /// Scrolls to the row of an element that was just listed and gives it the
+    /// keyboard. A row takes that only once it is on screen, which is after the
+    /// next layout; also, GTK gives the focus of a widget that was hidden to
+    /// another one before then.
+    pub fn focus_soon(&self, id: Uuid) {
+        let frames = std::cell::Cell::new(0);
+        self.add_tick_callback(move |panel, _| {
+            if frames.replace(frames.get() + 1) == 0 {
+                return glib::ControlFlow::Continue;
+            }
+            // Not if another search has taken it off the list again.
+            if let Some(at) = panel.position(id) {
+                let list = &panel.imp()._list_view;
+                // This only says which row is to have it when the list does.
+                list.scroll_to(at, gtk::ListScrollFlags::FOCUS, None);
+                list.grab_focus();
+            }
+            glib::ControlFlow::Break
+        });
+    }
+
+    fn position(&self, id: Uuid) -> Option<u32> {
+        let at = self
+            .store()
+            .iter::<Element>()
+            .position(|element| element.is_ok_and(|element| element.id() == id));
+        at.and_then(|at| u32::try_from(at).ok())
+    }
+
     /// Lists `elements`, or says why there is nothing to list.
     pub fn show(&self, elements: &[Element], searching: bool) {
         let imp = self.imp();
@@ -212,11 +307,7 @@ impl BrowsingPanel {
 
     /// Scrolls no further than it takes to show the row of this element.
     pub fn reveal(&self, id: Uuid) {
-        let at = self
-            .store()
-            .iter::<Element>()
-            .position(|element| element.is_ok_and(|element| element.id() == id));
-        if let Some(at) = at.and_then(|at| u32::try_from(at).ok()) {
+        if let Some(at) = self.position(id) {
             self.imp()
                 ._list_view
                 .scroll_to(at, gtk::ListScrollFlags::NONE, None);

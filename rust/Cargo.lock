@@ -362,7 +362,7 @@ dependencies = [
 
 [[package]]
 name = "cipher-core"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "aes",
  "base64 0.22.1",
@@ -397,7 +397,7 @@ dependencies = [
 
 [[package]]
 name = "cipher-gtk"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "base64 0.22.1",
  "cipher-core",
@@ -430,7 +430,7 @@ dependencies = [
 
 [[package]]
 name = "cipher-proxy"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "cipher-core",
  "serde_json",
@@ -2680,7 +2680,7 @@ dependencies = [
 
 [[package]]
 name = "spike-tools"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -2803,7 +2803,7 @@ checksum = "83176759e9416cf81ee66cb6508dbfe9c96f20b8b56265a39917551c23c70964"
 
 [[package]]
 name = "test-pkcs11"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "cryptoki-sys",
  "rsa",

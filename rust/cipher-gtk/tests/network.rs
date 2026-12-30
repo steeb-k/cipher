@@ -503,6 +503,11 @@ fn breach_check(app: &adw::Application) {
             .unwrap();
         safe.add_entry(root, "Fine", "me", "Zk9#vq2!Lm4@xT7&pW1^")
             .unwrap();
+        // No longer in use, so neither asked about nor reported.
+        for password in ["hunter2", "another one"] {
+            let gone = safe.add_entry(root, "Deleted", "", password).unwrap();
+            safe.trash(gone).unwrap();
+        }
     });
     let (window, _database) = open(app, &path);
     let settings = breach_dialog(&window);
@@ -513,6 +518,7 @@ fn breach_check(app: &adw::Application) {
         titles(&settings).contains(&"Leaked".into())
     });
     assert!(!titles(&settings).contains(&"Fine".into()));
+    assert!(!titles(&settings).contains(&"Deleted".into()));
     let requests = server.requests();
     assert_eq!(requests.len(), 2);
     for request in &requests {

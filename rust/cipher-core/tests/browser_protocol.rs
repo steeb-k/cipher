@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use browser_support::{block_on, code, integration, random, shown, Answer, Client, Host};
-use cipher_core::browser::{Pairing, Signal, FEATURES, PAIRING_PREFIX};
+use cipher_core::browser::{Handled, Pairing, Signal, FEATURES, PAIRING_PREFIX};
 use cipher_core::xml::Element;
 use cipher_core::{merge, Credentials, KdfSeed, Safe, Time, Uuid};
 use features_support::{entry, new_safe, root};
@@ -340,9 +340,14 @@ fn nothing_in_the_recycle_bin_is_offered_or_written() {
     host.safe_mut().set_otp(id, "JBSWY3DPEHPK3PXP").unwrap();
     let top = root(host.safe());
     let inner = host.safe_mut().add_group(top, "inner", None, "").unwrap();
+    let middle = host
+        .safe_mut()
+        .add_group(inner, "middle", None, "")
+        .unwrap();
+    let deep = host.safe_mut().add_group(middle, "deep", None, "").unwrap();
     let nested = entry(
         host.safe_mut(),
-        inner,
+        deep,
         "Nested",
         "bob",
         "https://example.com",
@@ -354,11 +359,14 @@ fn nothing_in_the_recycle_bin_is_offered_or_written() {
     let mut client = Client::paired(&integration, &mut host);
 
     assert!(client.offered(&mut host, PAGE).is_empty());
-    let totp = client.request(&mut host, "get-totp", json!({"uuid": hex(id)}));
-    assert_eq!(code(&totp), 18);
-    for gone in [id, nested] {
-        let reply = client.set_login(&mut host, PAGE, "x", "y", json!({"uuid": hex(gone)}));
-        assert_eq!(code(&reply), 18);
+    // Also for a server that asks for the login itself.
+    let keys = json!([{"id": client.id, "key": client.id_key}]);
+    let basic = json!({"url": PAGE, "submitUrl": PAGE, "httpAuth": "true", "keys": keys});
+    assert_eq!(code(&client.request(&mut host, "get-logins", basic)), 15);
+    host.safe_mut().set_otp(nested, "JBSWY3DPEHPK3PXP").unwrap();
+    for id in [id, nested] {
+        let totp = client.request(&mut host, "get-totp", json!({"uuid": hex(id)}));
+        assert_eq!(code(&totp), 18);
     }
     let groups = client
         .request(&mut host, "get-database-groups", json!({}))
@@ -1129,4 +1137,167 @@ fn a_browser_paired_again_keeps_its_pairing() {
     let again = safe.add_generated_browser_pairing("Firefox on a, 2026-12-29", "a2V5IGE=");
     assert_eq!(shown(&again), "Firefox on a, 2026-12-29");
     assert_eq!(safe.browser_pairings().len(), 1);
+}
+
+#[test]
+fn a_deleted_login_counts_as_none_and_is_saved_anew() {
+    let (mut host, _) = one_login();
+    let top = root(host.safe());
+    // Two groups down inside the bin, and the only one for its site.
+    let outer = host.safe_mut().add_group(top, "outer", None, "").unwrap();
+    let inner = host.safe_mut().add_group(outer, "inner", None, "").unwrap();
+    let deep = entry(
+        host.safe_mut(),
+        inner,
+        "deep.example",
+        "bob",
+        "https://deep.example/",
+    );
+    host.safe_mut().set_otp(deep, "JBSWY3DPEHPK3PXP").unwrap();
+    host.safe_mut().trash(outer).unwrap();
+    let integration = integration();
+    let mut client = Client::paired(&integration, &mut host);
+
+    let none = client.logins(&mut host, "https://deep.example/");
+    assert_eq!(none.unwrap_err()["errorCode"], "15", "no logins found");
+    let totp = client.request(&mut host, "get-totp", json!({"uuid": hex(deep)}));
+    assert_eq!(code(&totp), 18);
+    // Saving what the deleted entry holds makes a live one and leaves it be.
+    client
+        .set_login(
+            &mut host,
+            "https://deep.example/",
+            "bob",
+            "secret",
+            json!({}),
+        )
+        .unwrap();
+    assert_eq!(
+        client.offered(&mut host, "https://deep.example/"),
+        ["deep.example"]
+    );
+    let entries = client.logins(&mut host, "https://deep.example/").unwrap();
+    assert_ne!(entries["entries"][0]["uuid"], hex(deep));
+    assert_eq!(history(&host, deep), 0);
+    // Not implemented, so there is no listing that could hold deleted entries.
+    let listing = client.request(&mut host, "get-database-entries", json!({}));
+    assert_eq!(code(&listing), 12);
+}
+
+/// The browser still offers what was deleted a moment ago, and the user updates
+/// it with the password that the site has just been given.
+#[test]
+fn an_update_of_a_login_deleted_meanwhile_is_saved_as_a_new_one() {
+    let (mut host, id) = one_login();
+    let top = root(host.safe());
+    let outer = host.safe_mut().add_group(top, "outer", None, "").unwrap();
+    let inner = host.safe_mut().add_group(outer, "inner", None, "").unwrap();
+    let nested = entry(host.safe_mut(), inner, "Nested", "bob", PAGE);
+    let erased = entry(host.safe_mut(), top, "Erased", "carol", PAGE);
+    let integration = integration();
+    let mut client = Client::paired(&integration, &mut host);
+    assert_eq!(client.offered(&mut host, PAGE).len(), 3);
+    host.safe_mut().trash(id).unwrap();
+    host.safe_mut().trash(outer).unwrap();
+    host.safe_mut().delete(erased).unwrap();
+
+    for (gone, user) in [(id, "alice"), (nested, "bob"), (erased, "carol")] {
+        let extra = json!({"uuid": hex(gone)});
+        let reply = client
+            .set_login(&mut host, PAGE, user, "changed", extra.clone())
+            .unwrap();
+        assert_eq!(reply["error"], "", "what the extension takes for success");
+        assert_eq!(reply["savedAsNew"], "true");
+        // Sent again, it makes no second one.
+        client
+            .set_login(&mut host, PAGE, user, "changed", extra)
+            .unwrap();
+    }
+    let reply = client.logins(&mut host, PAGE).unwrap();
+    let entries = reply["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 3);
+    for entry in entries {
+        assert_eq!(entry["password"], "changed");
+        assert_eq!(entry["group"], "Root");
+        assert!(![id, nested, erased]
+            .map(hex)
+            .contains(&entry["uuid"].as_str().unwrap().into()));
+    }
+    // What was deleted stays as it was, where it was.
+    for gone in [id, nested] {
+        assert_eq!(
+            *host.safe().entry(gone).unwrap().password().unwrap(),
+            "secret"
+        );
+        assert_eq!(history(&host, gone), 0);
+    }
+    assert!(host.safe().entry(erased).is_none());
+    assert_eq!(host.safe().parent_of(id), host.safe().recycle_bin());
+
+    // One that this safe never had is not made up, and neither is a reference
+    // stored by this way.
+    let reply = client.set_login(&mut host, PAGE, "a", "b", json!({"uuid": "ab".repeat(16)}));
+    assert_eq!(code(&reply), 18);
+    let reference = Safe::reference(nested, 'P');
+    let reply = client.set_login(&mut host, PAGE, "a", &reference, json!({"uuid": hex(id)}));
+    assert_eq!(code(&reply), 6);
+    // An ordinary update does not say it.
+    let live = entries[0]["uuid"].clone();
+    let reply = client
+        .set_login(&mut host, PAGE, "alice", "again", json!({"uuid": live}))
+        .unwrap();
+    assert!(reply.get("savedAsNew").is_none());
+}
+
+/// A live entry may take its password from a deleted one. It is the live one
+/// that is offered, and it would not work without.
+#[test]
+fn a_reference_into_the_recycle_bin_is_resolved() {
+    let (mut host, id) = one_login();
+    let top = root(host.safe());
+    let live = entry(host.safe_mut(), top, "Live", "bob", PAGE);
+    host.safe_mut()
+        .set_password(live, &Safe::reference(id, 'P'))
+        .unwrap();
+    host.safe_mut().trash(id).unwrap();
+    let integration = integration();
+    let mut client = Client::paired(&integration, &mut host);
+    let reply = client.logins(&mut host, PAGE).unwrap();
+    assert_eq!(reply["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(reply["entries"][0]["uuid"], hex(live));
+    assert_eq!(reply["entries"][0]["password"], "secret");
+}
+
+#[test]
+fn a_question_that_is_not_asked_says_that_it_is_only_for_now() {
+    let (mut host, _) = one_login();
+    let integration = integration();
+    let mut client = Client::new(&integration);
+    client.exchange_keys(&mut host);
+    let (message, _) = client.envelope("associate", &client.association());
+    let message = message.to_string();
+    let mut ask = |client: &mut Client| match client.connection.start(&mut host, message.as_bytes())
+    {
+        Handled::AskPairing(pairing) => pairing,
+        Handled::Reply(reply) => panic!("{reply:?}"),
+    };
+    let pairing = ask(&mut client);
+    let reply = client.connection.refuse_for_now(pairing).unwrap();
+    let reply: Value = serde_json::from_slice(&reply).unwrap();
+    assert_eq!(
+        reply,
+        json!({
+            "action": "associate",
+            "error": "Action cancelled or denied",
+            "errorCode": "6",
+            "reason": "too-many-requests",
+        })
+    );
+    // Its place among the waiting questions is free again.
+    let pairing = ask(&mut client);
+    // A plain no does not say it.
+    let reply = client.connection.finish(&mut host, pairing, None).unwrap();
+    let reply: Value = serde_json::from_slice(&reply).unwrap();
+    assert!(reply.get("reason").is_none(), "{reply}");
+    assert!(host.safe().custom_data().is_empty());
 }

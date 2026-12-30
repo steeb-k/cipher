@@ -283,7 +283,10 @@ the safe has for a page. So the question (`service.rs`):
   Those that wait for that safe end with it;
 - is not asked for ten minutes after three in a row, within ten minutes, ended
   without a yes. A browser that goes away counts too, or reconnecting would get
-  around it. The user is told. Switching integration off and on forgives.
+  around it. The user is told, and again when a request is turned away, at most
+  once in five seconds; the window is not brought forward for it. The browser is
+  told that the refusal is only for now, without how long. Switching integration
+  off and on forgives.
 
 At most 32 clients are served. One that has not exchanged keys within 60 seconds
 is dropped, so that idle connections do not keep browsers out. A program of the
@@ -370,6 +373,13 @@ Deliberate, where Python is wrong:
 - A YubiKey that is not connected is said to be missing, not that the password
   is wrong.
 - A browser integration that could not take the socket is not shown as on.
+- A search leaves out the recycle bin and what is in it. When something there
+  matches, a button below the results says how many and lists them, marked
+  "Deleted", for that search only. Python lists them among the rest. This holds
+  also when the search is started inside the bin.
+- The password audit and the check for leaked passwords leave out the recycle
+  bin, so a deleted entry does not make a password "reused". The statistics
+  count what is in it apart.
 - "Save Automatically", "Run in the Background" and "Browser Integration" are on
   by default (the schema is shared, so in Python too).
 - The first save after unlocking, and of each day, keeps a backup of the file as

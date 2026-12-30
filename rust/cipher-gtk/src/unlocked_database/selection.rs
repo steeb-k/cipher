@@ -135,14 +135,9 @@ impl UnlockedDatabase {
         }
         let snapshot = self.snapshot();
         let selected = self.imp().selected.borrow().clone();
-        let permanent = |id: Uuid| {
-            snapshot
-                .recycle_bin
-                .is_some_and(|bin| snapshot.is_inside(id, bin))
-        };
         // Anything that goes for good is asked about, on its own too. Python
         // asks only about a mix, and does not look below the bin's own items.
-        let for_good = selected.iter().any(|id| permanent(*id));
+        let for_good = selected.iter().any(|id| snapshot.is_deleted(*id));
 
         // Entries first, so that each is recycled on its own, as in Python.
         let mut elements: Vec<(Uuid, Uuid, bool)> = selected

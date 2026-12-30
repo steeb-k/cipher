@@ -152,6 +152,17 @@ textview {
   text-decoration: line-through;
 }
 
+/* Marks what is in the recycle bin among search results. Filled, so that it is
+   not overlooked next to a password that can be copied. */
+.deleted-mark {
+  padding: 1px 8px;
+  border-radius: 999px;
+  background-color: var(--error-bg-color);
+  color: var(--error-fg-color);
+  font-size: smaller;
+  font-weight: bold;
+}
+
 .otp-action-row label.title {
   font-size: 24px;
 }

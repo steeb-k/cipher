@@ -51,6 +51,10 @@ const TESTS: &[Test] = &[
     ),
     ("a_program_that_keeps_asking_is_refused", nagging),
     (
+        "the_user_is_told_of_refusals_now_and_then",
+        told_of_refusals,
+    ),
+    (
         "a_question_names_its_safe_as_it_is",
         question_of_an_odd_safe,
     ),
@@ -680,20 +684,20 @@ fn several_at_once(app: &adw::Application) {
     };
     respond(&window, "connect");
     wait_until("the first answer", || !answered(&mut browsers).is_empty());
-    let next = || {
-        wait_until("the next question", || {
-            window
-                .visible_dialog()
-                .and_downcast::<adw::AlertDialog>()
-                .is_some_and(|dialog| {
-                    dialog != first && dialog.widget_name() == service::PAIRING_DIALOG
-                })
-        });
-        question(&window)
-    };
-    let second = next();
+    // Read as soon as it is there: on a busy machine the delay may be over by
+    // the time that anything else has been done.
+    let held = std::cell::Cell::new(false);
+    wait_until("the next question", || {
+        window
+            .visible_dialog()
+            .and_downcast::<adw::AlertDialog>()
+            .filter(|dialog| *dialog != first && dialog.widget_name() == service::PAIRING_DIALOG)
+            .inspect(|dialog| held.set(!dialog.is_response_enabled("connect")))
+            .is_some()
+    });
+    let second = question(&window);
     // Not at once, where the last button was.
-    assert!(!second.is_response_enabled("connect"));
+    assert!(held.get());
     spin(1500);
     assert!(second.is_response_enabled("connect"));
     assert_eq!(answered(&mut browsers).len(), 1, "answered unasked");
@@ -846,19 +850,23 @@ fn nagging(app: &adw::Application) {
     spin(200);
     assert!(!toasted(&window, QUIET));
     respond(&window, "cancel");
-    assert!(waiting.finish("associate", waits).is_err());
+    // A plain no, though it is the one too many.
+    let refused = waiting.finish("associate", waits).unwrap_err();
+    assert!(refused.get("reason").is_none(), "{refused}");
     // That was the third, so the one behind it is not asked about anymore.
-    assert!(behind.finish("associate", behind_waits).is_err());
+    let refused = behind.finish("associate", behind_waits).unwrap_err();
+    assert_eq!(refused["reason"], "too-many-requests");
     assert!(toasted(&window, QUIET));
     for _ in 0..20 {
         let mut again = Browser::with_keys();
         let nonce = again.ask_to_pair();
-        assert_eq!(
-            again.finish("associate", nonce).unwrap_err()["errorCode"],
-            "6"
-        );
+        let refused = again.finish("associate", nonce).unwrap_err();
+        assert_eq!(refused["errorCode"], "6");
+        assert_eq!(refused["reason"], "too-many-requests");
         assert!(window.visible_dialog().is_none(), "asked all the same");
     }
+    // No notice for each of a flood.
+    assert_eq!(times_told(&window), 1);
     // It does not last.
     spin(3000);
     let id = browser.pair(&window);
@@ -885,6 +893,58 @@ fn nagging(app: &adw::Application) {
 
 const QUIET: &str =
     "Too many requests to connect a browser. New ones are refused for a while. Try again later.";
+
+fn times_told(window: &Window) -> usize {
+    let sent = window.notifications();
+    sent.iter().filter(|sent| *sent == QUIET).count()
+}
+
+/// While requests are refused the user hears of them, but not of every one.
+fn told_of_refusals(app: &adw::Application) {
+    let path = a_safe("told");
+    switch_on();
+    service::set_quiet_time(Some(Duration::from_secs(60)));
+    let (window, _database) = open(app, &path);
+    for _ in 0..3 {
+        let mut browser = Browser::with_keys();
+        let nonce = browser.ask_to_pair();
+        question(&window);
+        respond(&window, "cancel");
+        assert!(browser.finish("associate", nonce).is_err());
+    }
+    wait_until("the notice", || times_told(&window) == 1);
+    let ask = || {
+        let mut browser = Browser::with_keys();
+        let nonce = browser.ask_to_pair();
+        let refused = browser.finish("associate", nonce).unwrap_err();
+        assert_eq!(refused["reason"], "too-many-requests");
+    };
+    ask();
+    assert_eq!(times_told(&window), 1, "told a moment ago");
+    spin(5200);
+    ask();
+    assert_eq!(times_told(&window), 2);
+    ask();
+    assert_eq!(times_told(&window), 2);
+
+    // In the tray: the window stays there, and what was said meanwhile does not
+    // pile up in front of what is said when it is back.
+    window.set_visible(false);
+    for told in 3..=5 {
+        spin(5200);
+        ask();
+        assert_eq!(times_told(&window), told);
+        assert!(!window.is_visible(), "brought forward");
+    }
+    window.present();
+    window.send_notification("Something else");
+    let start = std::time::Instant::now();
+    let shown = |text: &str| labels(&window).iter().any(|label| label == text);
+    wait_until("the last notice", || shown(QUIET));
+    wait_until("what comes after it", || shown("Something else"));
+    assert!(start.elapsed() < Duration::from_secs(9), "they piled up");
+    service::set_quiet_time(None);
+}
 
 /// A file may be named anything.
 fn question_of_an_odd_safe(app: &adw::Application) {
@@ -1670,7 +1730,7 @@ fn extension_over_time(app: &adw::Application) {
         safe.set_url(id, "https://example.com").unwrap();
     });
     switch_on();
-    let (window, _database) = open(app, &path);
+    let (window, _locked) = open(app, &path);
     let bridge = Bridge::start(&extension, "life");
     question(&window);
     respond(&window, "connect");
@@ -1678,7 +1738,9 @@ fn extension_over_time(app: &adw::Application) {
         activate(&window, "win.db.lock");
         wait_until("the lock", || window.view() == View::UnlockDatabase);
     });
-    bridge.step("unlock", || drop(unlock(&window, PASSWORD)));
+    let mut database = None;
+    bridge.step("unlock", || database = Some(unlock(&window, PASSWORD)));
+    let database = database.unwrap();
     bridge.step("rename", || {
         let (settings, list) = settings_list(&window);
         list.set_expanded(true);
@@ -1686,6 +1748,15 @@ fn extension_over_time(app: &adw::Application) {
         rename(&window, &list, "Mine");
         wait_until("the label", || labels(&list).contains(&"Mine".to_owned()));
         settings.force_close();
+    });
+    let mut deleted = None;
+    bridge.step("delete bob", || {
+        let bob = database.snapshot();
+        let bob = bob.entries().find(|entry| entry.username == "bob");
+        let id = bob.expect("what was saved").id;
+        database.apply(move |safe| safe.trash(id));
+        settle(&database);
+        deleted = Some(id);
     });
     let mut other = None;
     bridge.step("second safe", || other = Some(open(app, &second)));
@@ -1709,8 +1780,35 @@ fn extension_over_time(app: &adw::Application) {
     });
     question(&window);
     respond(&window, "connect");
+    let revoke = || {
+        let (settings, list) = settings_list(&window);
+        list.set_expanded(true);
+        spin(300);
+        button_tip(&list, "Revoke Access").emit_clicked();
+        wait_until("the revocation", || pairings(&path).is_empty());
+        settings.force_close();
+    };
+    bridge.step("refuse", || {
+        revoke();
+        service::set_quiet_time(Some(Duration::from_secs(600)));
+        for _ in 0..3 {
+            let mut other = Browser::with_keys();
+            let nonce = other.ask_to_pair();
+            question(&window);
+            respond(&window, "cancel");
+            assert!(other.finish("associate", nonce).is_err());
+        }
+        wait_until("the notice", || toasted(&window, QUIET));
+    });
+    bridge.step("ask again", || service::set_quiet_time(None));
+    question(&window);
+    respond(&window, "connect");
     bridge.finish();
     assert_eq!((pairings(&path).len(), pairings(&second).len()), (1, 1));
+    let deleted = deleted.unwrap();
+    read_file(&path, |safe| {
+        assert_eq!(safe.parent_of(deleted), safe.recycle_bin());
+    });
     // The label went with the pairing it was for.
     let shown = read_file(&path, |safe| safe.browser_pairings()[0].shown_name());
     assert_eq!(shown, naming::name_for(says_firefox(&extension)));

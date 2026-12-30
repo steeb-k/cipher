@@ -102,6 +102,9 @@ mod imp {
 
         /// One object for each group and entry, kept for as long as it exists.
         pub elements: RefCell<HashMap<Uuid, Element>>,
+        /// Set by the button below the search results, for the search that is
+        /// typed; never remembered beyond it.
+        pub show_deleted: Cell<bool>,
         /// The group being browsed.
         pub current: Cell<Option<Uuid>>,
         /// What the page on the right shows.
@@ -132,6 +135,7 @@ mod imp {
             if self.search_active.replace(active) == active {
                 return;
             }
+            self.show_deleted.set(false);
             self._search_bar.set_search_mode(active);
             if active {
                 self._search_entry.grab_focus();
@@ -235,6 +239,14 @@ mod imp {
             self.headerbar.set(headerbar).expect("constructed once");
             self.panel.set(panel).expect("constructed once");
 
+            // At once, unlike `search-changed`: another search hides the
+            // deleted matches again, also if it ends up the same.
+            let weak = self.obj().downgrade();
+            self._search_entry.connect_changed(move |_| {
+                if let Some(page) = weak.upgrade() {
+                    page.imp().show_deleted.set(false);
+                }
+            });
             let weak = self.obj().downgrade();
             self._search_entry.connect_search_changed(move |_| {
                 if let Some(page) = weak.upgrade() {
@@ -496,16 +508,53 @@ impl UnlockedDatabase {
         let snapshot = self.snapshot();
         let search = imp.search_active.get().then(|| imp._search_entry.text());
         let search = search.as_deref().filter(|text| !text.is_empty());
-        let ids = element::listed(
+        let listed = element::listed(
             &snapshot,
             self.current_group(),
             search,
             config_manager::get_sort_order(),
         );
-        let elements: Vec<Element> = ids.iter().filter_map(|id| self.element(*id)).collect();
+        let show_deleted = imp.show_deleted.get();
+        let deleted: &[Uuid] = if show_deleted { &listed.deleted } else { &[] };
+        let marked = listed.found.iter().map(|id| (id, false));
+        let elements: Vec<Element> = marked
+            .chain(deleted.iter().map(|id| (id, true)))
+            .filter_map(|(id, deleted)| {
+                let element = self.element(*id)?;
+                if element.deleted() != deleted {
+                    element.set_deleted(deleted);
+                }
+                Some(element)
+            })
+            .collect();
         let panel = self.panel();
+        panel.offer_deleted(if show_deleted {
+            0
+        } else {
+            listed.deleted.len()
+        });
         panel.show(&elements, search.is_some());
         panel.selection().set_selected_id(imp.open.get());
+    }
+
+    /// Lists the deleted matches of the search too, until it is another one.
+    pub fn show_deleted_matches(&self) {
+        if !self.is_live() {
+            return;
+        }
+        self.start_lock_timer();
+        self.imp().show_deleted.set(true);
+        self.refresh_list();
+        // The button is gone, and the keyboard goes to what it brought.
+        let panel = self.panel();
+        let first = panel
+            .store()
+            .iter::<Element>()
+            .filter_map(Result::ok)
+            .find(Element::deleted);
+        if let Some(first) = first {
+            panel.focus_soon(first.id());
+        }
     }
 
     fn on_changed(&self, changes: &Changes) {
@@ -833,10 +882,7 @@ impl UnlockedDatabase {
         };
         let snapshot = self.snapshot();
         // From the recycle bin it goes for good, as in a selection.
-        if snapshot
-            .recycle_bin
-            .is_some_and(|bin| snapshot.is_inside(open, bin))
-        {
+        if snapshot.is_deleted(open) {
             let weak = self.downgrade();
             self.ask_to_delete_for_good(move || {
                 if let Some(page) = weak.upgrade() {
@@ -1144,11 +1190,7 @@ impl UnlockedDatabase {
         let jobs: Vec<(Uuid, String)> = snapshot
             .entries()
             .filter(|item| !item.url.is_empty() && item.custom_icon.is_none())
-            .filter(|item| {
-                snapshot
-                    .recycle_bin
-                    .is_none_or(|bin| !snapshot.is_inside(item.id, bin))
-            })
+            .filter(|item| !snapshot.is_deleted(item.id))
             .map(|item| (item.id, item.url.clone()))
             .collect();
         if jobs.is_empty() {

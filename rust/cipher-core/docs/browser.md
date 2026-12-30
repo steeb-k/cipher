@@ -61,6 +61,13 @@ but `iconColor`, so it keeps showing 2.7.0 until it reads `cipherVersion`.
 
 Errors are `{action, error, errorCode}`, the code a string.
 
+An application that will not put a pairing question to the user because it has
+been asked too often calls `refuse_for_now`. That reply to `associate` is code
+6, as for any refusal, with `"reason": "too-many-requests"` added, and so is the
+one to a request that finds four questions waiting or one from the same browser.
+It says nothing of how long. KeePassXC-Browser and Cipher Bridge before 0.9.13 read
+only `error` and `errorCode`. No other reply has a `reason`.
+
 ## Encryption
 
 NaCl's `crypto_box`, from the crate of that name, checked against PyNaCl's
@@ -177,8 +184,16 @@ wildcards and quoted exact addresses in further URLs are not read.
   Specific codes are used where Python sent 0: empty password 6, missing entry
   or no usable one-time password 18.
 - A save that fails is answered with an error, not with success.
-- Entries in the recycle bin are not offered, filled, or given a one-time
-  password, and the bin is not listed as a group, saved into or created into.
+- Entries in the recycle bin, at any depth, are not offered, filled, or given a
+  one-time password, and the bin is not listed as a group, saved into or created
+  into. A site whose only entry is there has no logins (code 15), and saving
+  one makes a new entry. An update of an entry that has been deleted since it
+  was offered (in the bin, or for good) leaves that one alone and is saved as a
+  new entry too, because the site already has the new password. The reply then
+  has `"savedAsNew": "true"`. An entry that never was in the safe is still
+  refused (code 18).
+- A field reference to an entry in the recycle bin is still resolved, or the
+  live entry that has it would be filled with the reference itself.
 - An update saves the old version to history first, if anything changes.
 - A pairing is not named by the user but generated (see "Pairings"), and a
   second pairing under a name takes the name with ` (2)`; the host is told what

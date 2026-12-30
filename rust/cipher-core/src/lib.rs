@@ -65,7 +65,7 @@ pub use key_file::key_file_element;
 pub use merge::{adopt_merged, merge, Adopted, MergeError, MergeResult};
 pub use model::{Attachment, Color, EntryRef, GroupRef, COLOR_KEY, OTP_KEY, RESERVED_KEYS};
 pub use safe::{KdfSeed, NewSafe, NewSafeOptions, Safe};
-pub use search::{ListItem, SearchOptions, SortOrder};
+pub use search::{ListItem, SearchOptions, SearchResults, SortOrder};
 pub use session::{
     ChangeError, CreateError, ExitOutcome, ExternalChanges, OpenError, Problem, ProblemKind,
     Report, Session, Status, Unlocked, ANOTHER_SAFE,

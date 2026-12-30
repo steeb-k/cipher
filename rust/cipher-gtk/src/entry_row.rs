@@ -36,6 +36,8 @@ mod imp {
         /// What the row shows, and the handlers on it.
         pub shown: std::cell::RefCell<Option<(Element, Vec<glib::SignalHandlerId>)>>,
         pub check_handler: std::cell::RefCell<Option<glib::SignalHandlerId>>,
+        /// Marks a search result that is in the recycle bin.
+        pub deleted_label: std::cell::OnceCell<gtk::Label>,
     }
 
     #[glib::object_subclass]
@@ -112,7 +114,13 @@ mod imp {
     }
 
     #[glib::derived_properties]
-    impl ObjectImpl for EntryRow {}
+    impl ObjectImpl for EntryRow {
+        fn constructed(&self) {
+            self.parent_constructed();
+            let label = crate::element::deleted_label(&*self._prefix_stack);
+            self.deleted_label.set(label).expect("constructed once");
+        }
+    }
     impl WidgetImpl for EntryRow {}
     impl BinImpl for EntryRow {}
 }
@@ -184,6 +192,9 @@ impl EntryRow {
             imp._prefix_stack.set_visible_child(&*imp._entry_icon);
         }
         imp._selection_checkbox.set_active(element.selected());
+        if let Some(label) = imp.deleted_label.get() {
+            label.set_visible(element.deleted());
+        }
         self.set_sensitive(!element.cut());
     }
 

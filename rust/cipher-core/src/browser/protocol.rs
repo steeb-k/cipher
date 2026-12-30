@@ -115,6 +115,8 @@ impl ErrorCode {
 struct Failure {
     code: ErrorCode,
     message: &'static str,
+    /// Cipher's own, for a browser that knows of it.
+    reason: Option<&'static str>,
 }
 
 impl From<ErrorCode> for Failure {
@@ -122,12 +124,27 @@ impl From<ErrorCode> for Failure {
         Self {
             code,
             message: code.message(),
+            reason: None,
         }
     }
 }
 
 fn failure(code: ErrorCode, message: &'static str) -> Failure {
-    Failure { code, message }
+    Failure {
+        code,
+        message,
+        reason: None,
+    }
+}
+
+/// A pairing that was turned away without asking the user. The code is that of
+/// a refusal; the `reason`, which KeePassXC's clients ignore, says that it is
+/// only for now.
+fn not_now() -> Failure {
+    Failure {
+        reason: Some("too-many-requests"),
+        ..ErrorCode::ActionCancelledOrDenied.into()
+    }
 }
 
 /// Why a change was not made or kept.
@@ -424,13 +441,15 @@ fn id_text(id: Uuid) -> String {
 fn error_reply(action: &str, failure: &Failure) -> Vec<u8> {
     // The code as a string, as KeePassXC sends it: the extension takes a
     // number 0 to mean that there is no error, and never finishes the request.
-    json!({
+    let mut reply = json!({
         "action": action,
         "error": failure.message,
         "errorCode": (failure.code as u8).to_string(),
-    })
-    .to_string()
-    .into_bytes()
+    });
+    if let Some(reason) = failure.reason {
+        reply["reason"] = reason.into();
+    }
+    reply.to_string().into_bytes()
 }
 
 fn read<T>(
@@ -556,8 +575,23 @@ struct NewLogin<'a> {
     group: Option<&'a str>,
 }
 
-/// The entry that was changed or made, if any.
-fn store_login(safe: &mut Safe, new: &NewLogin<'_>) -> Result<Option<Uuid>, Failure> {
+enum Stored {
+    Changed(Uuid),
+    Made(Uuid),
+    /// There is a live entry with exactly this already.
+    There,
+}
+
+/// Whether an entry was there once: it is in the recycle bin, or on record as
+/// deleted for good.
+fn was_deleted(safe: &Safe, id: Uuid) -> bool {
+    match safe.entry(id) {
+        Some(_) => recycled(safe, id),
+        None => safe.deleted_ids().any(|deleted| deleted == id),
+    }
+}
+
+fn store_login(safe: &mut Safe, new: &NewLogin<'_>) -> Result<Stored, Failure> {
     let unknown = || failure(ErrorCode::Unknown, "Cipher could not store the login");
     // A page chooses what is in its form. If it could have a reference stored,
     // filling the login in later would hand it the password of another entry.
@@ -568,12 +602,17 @@ fn store_login(safe: &mut Safe, new: &NewLogin<'_>) -> Result<Option<Uuid>, Fail
         )),
         false => Ok(()),
     };
-    if let Some(uuid) = new.uuid {
-        // Deleted since it was offered: making it anew would bring back what
-        // the user removed.
-        let id = Uuid::from_hex(uuid)
-            .filter(|&id| safe.entry(id).is_some() && !recycled(safe, id))
-            .ok_or(ErrorCode::NoValidUuidProvided)?;
+    let updated = new
+        .uuid
+        .map(|uuid| Uuid::from_hex(uuid).ok_or(ErrorCode::NoValidUuidProvided))
+        .transpose()?
+        // Deleted since it was offered. The deleted entry is left as it is, and
+        // the login is stored as a new one: refused, the password that the site
+        // has just been given would be lost. KeePassXC does the same.
+        .filter(|&id| !was_deleted(safe, id));
+    if let Some(id) = updated {
+        // Never heard of, as if it were from another safe.
+        safe.entry(id).ok_or(ErrorCode::NoValidUuidProvided)?;
         let differs =
             |key: &str, value: &str| safe.resolved_field(id, key).is_none_or(|old| *old != value);
         // A field that refers to another entry stays a reference unless what
@@ -595,7 +634,7 @@ fn store_login(safe: &mut Safe, new: &NewLogin<'_>) -> Result<Option<Uuid>, Fail
         if password {
             safe.set_password(id, new.password).map_err(|_| unknown())?;
         }
-        return Ok(Some(id));
+        return Ok(Stored::Changed(id));
     }
 
     for value in [new.url, new.login, new.password] {
@@ -628,13 +667,13 @@ fn store_login(safe: &mut Safe, new: &NewLogin<'_>) -> Result<Option<Uuid>, Fail
         .group(group)
         .is_some_and(|group| group.entries().any(same))
     {
-        return Ok(None);
+        return Ok(Stored::There);
     }
     let id = safe
         .add_entry(group, &title, &login, new.password)
         .map_err(|_| unknown())?;
     safe.set_url(id, new.url).map_err(|_| unknown())?;
-    Ok(Some(id))
+    Ok(Stored::Made(id))
 }
 
 /// The group at a slash-separated path below the root, with the missing levels
@@ -756,6 +795,17 @@ impl Connection {
             .unwrap_or_else(|failure| self.failed(host, "associate", trigger, &failure));
         // It may have been switched off while saving.
         self.integration.is_on().then_some(reply)
+    }
+
+    /// [`finish`](Self::finish) for a question that the application will not
+    /// put to the user because it was asked too often. The browser is told that
+    /// this is only for now.
+    pub fn refuse_for_now(&mut self, pairing: PendingPairing) -> Option<Vec<u8>> {
+        // Frees its place among the waiting ones.
+        drop(pairing);
+        self.integration
+            .is_on()
+            .then(|| error_reply("associate", &not_now()))
     }
 
     fn failed(
@@ -953,10 +1003,7 @@ impl Connection {
             .ok_or(ErrorCode::AssociationFailed)?
             .to_owned();
         let hash = read(host, hash_of)?;
-        let question = self
-            .integration
-            .ask(self.id)
-            .ok_or(ErrorCode::ActionCancelledOrDenied)?;
+        let question = self.integration.ask(self.id).ok_or_else(not_now)?;
         Ok(PendingPairing {
             request: PairingRequest {
                 browser: browser_name(payload),
@@ -1103,16 +1150,25 @@ impl Connection {
         let (stored, hash, wants_icon) = change(&self.integration, host, |safe| {
             let stored = store_login(safe, &new)?;
             // Only for an entry without one: never replace the user's choice.
-            let wants_icon = stored
-                .and_then(|id| safe.entry(id))
-                .is_some_and(|entry| entry.custom_icon().is_none());
+            let wants_icon = match stored {
+                Stored::Changed(id) | Stored::Made(id) => safe
+                    .entry(id)
+                    .filter(|entry| entry.custom_icon().is_none())
+                    .map(|_| id),
+                Stored::There => None,
+            };
             Ok((stored, hash_of(safe)?, wants_icon))
         })?;
-        if let Some(id) = stored.filter(|_| wants_icon && flag(payload, "downloadFavicon")) {
+        if let Some(id) = wants_icon.filter(|_| flag(payload, "downloadFavicon")) {
             host.fetch_favicon(id, url);
         }
         // `error` has to be there and empty; the extension reads success from it.
-        Ok(json!({"count": null, "entries": null, "error": "", "hash": hash}))
+        let mut reply = json!({"count": null, "entries": null, "error": "", "hash": hash});
+        if new.uuid.is_some() && !matches!(stored, Stored::Changed(_)) {
+            // Cipher's own: what was to be updated has been deleted.
+            reply["savedAsNew"] = "true".into();
+        }
+        Ok(reply)
     }
 
     fn get_totp(

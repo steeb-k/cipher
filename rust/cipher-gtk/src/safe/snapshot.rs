@@ -110,6 +110,11 @@ impl Snapshot {
         false
     }
 
+    /// Whether `id` is the recycle bin or somewhere in it.
+    pub fn is_deleted(&self, id: Uuid) -> bool {
+        self.recycle_bin.is_some_and(|bin| self.is_inside(id, bin))
+    }
+
     pub fn entries(&self) -> impl Iterator<Item = &Item> {
         self.order
             .iter()

@@ -953,10 +953,13 @@ impl Safe {
         Ok(true)
     }
 
-    /// The recycle bin, if the safe has one.
+    /// The recycle bin, if the safe has one: the group that the safe names as
+    /// its bin, whatever it is called. Never the root group, or everything
+    /// would count as deleted, and deleting anything would be for good.
     pub fn recycle_bin(&self) -> Option<Uuid> {
         let text = self.document.root.child("Meta")?.text_of("RecycleBinUUID");
-        let id = Uuid::decode(&text).filter(|&id| id != Uuid::NIL)?;
+        let id =
+            Uuid::decode(&text).filter(|&id| id != Uuid::NIL && Some(id) != self.root_uuid())?;
         self.group(id).map(|_| id)
     }
 

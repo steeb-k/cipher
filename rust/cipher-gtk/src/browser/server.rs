@@ -48,14 +48,29 @@ fn key_exchange_limit() -> Duration {
 /// Chunks read from a client and not yet handled.
 const READ_AHEAD: usize = 4;
 
+/// What became of a question about a pairing.
+enum Verdict {
+    /// The name to pair under, or `None` for no.
+    Said(Option<String>),
+    /// Not asked, since there were too many.
+    NotNow,
+}
+
 /// Gives the user's answer to a pairing to the connection that asked. Dropped
 /// without one, the answer is no.
-pub struct Answer(Option<Box<dyn FnOnce(Option<String>) + Send>>);
+pub struct Answer(Option<Box<dyn FnOnce(Verdict) + Send>>);
 
 impl Answer {
     pub fn give(mut self, name: Option<String>) {
         if let Some(send) = self.0.take() {
-            send(name);
+            send(Verdict::Said(name));
+        }
+    }
+
+    /// No, and the browser is told that this is only for now.
+    pub fn refuse_for_now(mut self) {
+        if let Some(send) = self.0.take() {
+            send(Verdict::NotNow);
         }
     }
 }
@@ -63,14 +78,14 @@ impl Answer {
 impl Drop for Answer {
     fn drop(&mut self) {
         if let Some(send) = self.0.take() {
-            send(None);
+            send(Verdict::Said(None));
         }
     }
 }
 
 enum Event {
     Data(Vec<u8>),
-    Answer(u64, Option<String>),
+    Answer(u64, Verdict),
     Signal(Signal),
     Closed,
 }
@@ -371,17 +386,21 @@ impl Client {
                         }
                     }
                 }
-                Event::Answer(number, name) => {
+                Event::Answer(number, verdict) => {
                     let Some(asked) = self.pairing.take_if(|asked| asked.number == number) else {
                         continue;
                     };
-                    let reply = host::finish(
-                        &self.connection,
-                        &self.frontend,
-                        asked.safe,
-                        asked.pairing,
-                        name,
-                    );
+                    let reply = match verdict {
+                        Verdict::Said(name) => host::finish(
+                            &self.connection,
+                            &self.frontend,
+                            asked.safe,
+                            asked.pairing,
+                            name,
+                        ),
+                        // Needs no safe.
+                        Verdict::NotNow => lock(&self.connection).refuse_for_now(asked.pairing),
+                    };
                     if !send(&mut stream, reply.as_deref()) || reply.is_none() {
                         break;
                     }
@@ -412,8 +431,8 @@ impl Client {
                 let request: PairingRequest = pairing.request().clone();
                 let number = host::question_number();
                 let events = self.events.clone();
-                let answer = Answer(Some(Box::new(move |name| {
-                    let _ = events.send(Event::Answer(number, name));
+                let answer = Answer(Some(Box::new(move |verdict| {
+                    let _ = events.send(Event::Answer(number, verdict));
                 })));
                 // The connection has one question at a time, so none is open here.
                 self.pairing = Some(Question {

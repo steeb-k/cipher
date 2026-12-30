@@ -5,6 +5,7 @@
 
 use std::sync::OnceLock;
 
+use gettextrs::gettext;
 use gtk::prelude::*;
 use gtk::subclass::prelude::*;
 use gtk::{gio, glib};
@@ -29,6 +30,9 @@ mod imp {
         pub cut: Cell<bool>,
         #[property(get, set, name = "selection-mode")]
         pub selection_mode: Cell<bool>,
+        /// Listed by a search although it is in the recycle bin.
+        #[property(get, set)]
+        pub deleted: Cell<bool>,
         pub item: RefCell<Option<Item>>,
     }
 
@@ -177,14 +181,41 @@ impl Selection {
     }
 }
 
+/// The mark of a deleted search result, hidden until a row needs it. It goes
+/// after the titles, which follow `icon` in the row templates.
+pub(crate) fn deleted_label(icon: &impl IsA<gtk::Widget>) -> gtk::Label {
+    let label = gtk::Label::builder()
+        .label(gettext("Deleted"))
+        .valign(gtk::Align::Center)
+        .visible(false)
+        .build();
+    label.add_css_class("deleted-mark");
+    let titles = icon.next_sibling();
+    let row = icon.parent().and_downcast::<gtk::Box>();
+    if let Some(row) = row {
+        row.insert_child_after(&label, titles.as_ref());
+    }
+    label
+}
+
+/// What a list is to hold, in order.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Listed {
+    pub found: Vec<cipher_core::Uuid>,
+    /// The matches of a search that are in the recycle bin, which are shown
+    /// only when the user asks. Empty without a search.
+    pub deleted: Vec<cipher_core::Uuid>,
+}
+
 /// The group's groups and entries, or everything that matches `search`, in the
-/// order they are listed.
+/// order they are listed. A search keeps the recycle bin apart, as
+/// `Safe::search_with_deleted` does.
 pub fn listed(
     snapshot: &Snapshot,
     group: cipher_core::Uuid,
     search: Option<&str>,
     order: SortOrder,
-) -> Vec<cipher_core::Uuid> {
+) -> Listed {
     let mut items: Vec<&Item> = match search {
         None => snapshot
             .children
@@ -214,7 +245,15 @@ pub fn listed(
             items.sort_by_key(|item| (!item.is_group, std::cmp::Reverse(item.created)));
         }
     }
-    items.into_iter().map(|item| item.id).collect()
+    let mut listed = Listed::default();
+    for item in items {
+        if search.is_none() || !snapshot.is_deleted(item.id) {
+            listed.found.push(item.id);
+        } else if Some(item.id) != snapshot.recycle_bin {
+            listed.deleted.push(item.id);
+        }
+    }
+    listed
 }
 
 /// `term` is lower case. Passwords and attributes are not searched.
@@ -284,6 +323,7 @@ mod tests {
 
     fn names(snapshot: &Snapshot, search: Option<&str>, order: SortOrder) -> Vec<String> {
         listed(snapshot, Uuid([0; 16]), search, order)
+            .found
             .into_iter()
             .map(|id| snapshot.get(id).unwrap().title.clone())
             .collect()
@@ -323,5 +363,138 @@ mod tests {
         assert_eq!(names(&snapshot, Some("wORK"), SortOrder::AToZ), ["two"]);
         assert_eq!(names(&snapshot, Some("ONE"), SortOrder::AToZ), ["one"]);
         assert!(names(&snapshot, Some("zzz"), SortOrder::AToZ).is_empty());
+    }
+
+    /// How many searches found something of both kinds.
+    fn agree(safe: &cipher_core::Safe) -> usize {
+        use cipher_core::ListItem;
+        let snapshot = Snapshot::take(safe);
+        let bin = safe.recycle_bin();
+        let sorted = |mut ids: Vec<Uuid>| {
+            ids.sort_by_key(|id| id.0);
+            ids
+        };
+        let ids = |items: &[ListItem]| {
+            let ids = items.iter().map(|item| match item {
+                ListItem::Group(id) | ListItem::Entry(id) => *id,
+            });
+            sorted(ids.collect())
+        };
+        let mut both = 0;
+        for query in ["b", "BANK", "stras", "ß", "ü", "recycle", "1", "zzz", " "] {
+            let ours = listed(
+                &snapshot,
+                snapshot.root_uuid(),
+                Some(query),
+                SortOrder::OldestFirst,
+            );
+            let theirs = safe.search_with_deleted(query, cipher_core::SortOrder::OldestFirst);
+            assert_eq!(sorted(ours.found.clone()), ids(&theirs.found), "{query}");
+            assert_eq!(
+                sorted(ours.deleted.clone()),
+                ids(&theirs.deleted),
+                "{query}"
+            );
+            both += usize::from(!ours.found.is_empty() && !ours.deleted.is_empty());
+            for id in ours.found.iter().chain(&ours.deleted) {
+                let inside = bin.is_some_and(|bin| safe.is_inside(*id, bin));
+                assert_eq!(ours.deleted.contains(id), inside);
+            }
+        }
+        both
+    }
+
+    /// The core has the same rule for other front ends. On trees made at
+    /// random, both find the same and take the same for deleted.
+    #[test]
+    fn the_core_agrees_on_what_is_found_and_what_is_deleted() {
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut below = move |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 16) as usize % n
+        };
+        let words = [
+            "Bank",
+            "bank old",
+            "Übung",
+            "STRASSE",
+            "straße",
+            "Recycle Bin",
+            "",
+        ];
+        let mut both = 0;
+        for _round in 0..60 {
+            let mut safe = cipher_core::Safe::create(cipher_core::NewSafeOptions {
+                kdf: cipher_core::Kdf::Aes { rounds: 1 },
+                ..Default::default()
+            })
+            .unwrap()
+            .unlock_with(cipher_core::Credentials::password("p"))
+            .unwrap();
+            let root = safe.root_uuid().unwrap();
+            let (mut groups, mut entries) = (vec![root], Vec::new());
+            for _step in 0..60 {
+                let group = groups[below(groups.len())];
+                let word = words[below(words.len())];
+                let any = [groups[below(groups.len())]]
+                    .into_iter()
+                    .chain(entries.get(below(entries.len() + 1)).copied())
+                    .last()
+                    .unwrap();
+                match below(10) {
+                    0..=2 => groups.push(safe.add_group(group, word, None, "").unwrap()),
+                    3..=5 => {
+                        let id = safe.add_entry(group, word, "", "").unwrap();
+                        let other = words[below(words.len())];
+                        match below(5) {
+                            0 => drop(safe.set_url(id, other).unwrap()),
+                            1 => drop(safe.set_username(id, other).unwrap()),
+                            2 => drop(safe.set_notes(id, other).unwrap()),
+                            3 => safe.set_tags(id, &[other.to_owned()]).unwrap(),
+                            // Not searched by either.
+                            _ => drop(safe.set_attribute(id, "Key", other, true).unwrap()),
+                        }
+                        entries.push(id);
+                    }
+                    // Refused for the root group and what holds the bin.
+                    6..=7 => drop(safe.trash(any)),
+                    8 => drop(safe.move_to(any, group)),
+                    _ => drop(safe.set_name(any, word)),
+                }
+                groups.retain(|id| safe.group(*id).is_some());
+                entries.retain(|id| safe.entry(*id).is_some());
+                // The bin can be moved about and named like anything else.
+                groups.extend(safe.recycle_bin().filter(|bin| !groups.contains(bin)));
+            }
+            both += agree(&safe);
+        }
+        assert!(both > 100, "the trees say little: {both}");
+    }
+
+    #[test]
+    fn the_core_agrees_on_files_of_other_programs() {
+        for (file, password) in [
+            ("kdbx31_base.kdbx", "demopass"),
+            ("keepassdx/1-recycled-one.kdbx", "lab-master-pass-1"),
+            ("keepassdx/2-recycled-both.kdbx", "lab-master-pass-1"),
+            ("formats/lab/xc-on-kdbx31.kdbx", "demopass"),
+        ] {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../cipher-core/tests/data")
+                .join(file);
+            let bytes = std::fs::read(path).unwrap();
+            let credentials = cipher_core::Credentials::password(password);
+            let mut safe = cipher_core::Safe::open(&bytes, credentials).unwrap();
+            agree(&safe);
+            // Everything but one, and that includes what is in the bin.
+            let ids: Vec<Uuid> = safe.entries().filter_map(|entry| entry.uuid()).collect();
+            for id in ids.iter().skip(1) {
+                let _ = safe.trash(*id);
+            }
+            assert!(safe.recycle_bin().is_some(), "{file}");
+            agree(&safe);
+        }
     }
 }

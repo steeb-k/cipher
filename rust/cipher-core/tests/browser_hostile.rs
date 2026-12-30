@@ -469,8 +469,12 @@ fn only_a_few_browsers_can_be_waiting_for_an_answer() {
         })
         .collect();
     // One connection asks once at a time, and there is no further place.
-    assert_eq!(code(&waiting[0].associate(&mut other)), 6);
-    assert_eq!(code(&late.associate(&mut other)), 6);
+    for client in [&mut waiting[0], &mut late] {
+        let refused = client.associate(&mut other).unwrap_err();
+        assert_eq!(refused["errorCode"], "6");
+        // Trying again later is what helps.
+        assert_eq!(refused["reason"], "too-many-requests");
+    }
     assert!(other.asked.is_empty());
     // Those went away, and with them their questions.
     drop(pending);

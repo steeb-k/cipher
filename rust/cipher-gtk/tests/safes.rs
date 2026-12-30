@@ -16,8 +16,10 @@ use std::time::Duration;
 use adw::prelude::*;
 use cipher_core::{Credentials, KeySource};
 use cipher_gtk::config_manager as settings;
+use cipher_gtk::entry_row::EntryRow;
+use cipher_gtk::group_row::GroupRow;
 use cipher_gtk::safe::{Changes, SafeSession};
-use cipher_gtk::unlocked_database::{KEY_DIALOG, OTHER_SAFE_DIALOG};
+use cipher_gtk::unlocked_database::{UnlockedDatabase, KEY_DIALOG, OTHER_SAFE_DIALOG};
 use cipher_gtk::widgets::window::{View, Window};
 use common::*;
 use gtk::{gio, glib};
@@ -30,6 +32,14 @@ const TESTS: &[Test] = &[
     ("attributes_and_attachments", attributes_and_attachments),
     ("groups_selection_and_delete", groups_selection_and_delete),
     ("search_and_sort", search_and_sort),
+    ("search_hides_the_recycle_bin", search_hides_the_recycle_bin),
+    (
+        "deleted_results_while_things_change",
+        deleted_results_while_things_change,
+    ),
+    ("deleted_results_in_a_selection", deleted_results_selected),
+    ("deleted_results_stand_out", deleted_results_stand_out),
+    ("deleted_ones_are_counted_apart", counted_apart),
     ("untouched_new_entry", untouched_new_entry),
     ("saving", saving),
     ("outside_change_is_merged", outside_change_is_merged),
@@ -481,6 +491,526 @@ fn search_and_sort(app: &adw::Application) {
     activate(&window, "win.go_back");
     assert!(!database.search_active());
     assert_eq!(listed(&database), ["Bank", "Alpha", "beta"]);
+}
+
+/// The button that offers the deleted matches, if it is there.
+fn offer(database: &UnlockedDatabase) -> Option<gtk::Button> {
+    all::<gtk::Button>(&database.panel())
+        .into_iter()
+        .filter(|button| button.is_visible())
+        .find(|button| labels(button).iter().any(|l| l.contains(" deleted item")))
+}
+
+fn offered(database: &UnlockedDatabase) -> Option<String> {
+    offer(database).map(|button| labels(&button).join(""))
+}
+
+/// The titles of the listed rows that are marked as deleted on screen.
+fn marked(database: &UnlockedDatabase) -> usize {
+    spin(100);
+    all::<gtk::Label>(&database.panel())
+        .into_iter()
+        .filter(|label| label.label() == "Deleted" && label.is_mapped())
+        .count()
+}
+
+fn search_hides_the_recycle_bin(app: &adw::Application) {
+    let path = safe_in("search-bin", |safe, root| {
+        safe.add_entry(root, "Bank now", "", "").unwrap();
+        safe.add_entry(root, "Mail", "", "").unwrap();
+        let group = safe.add_group(root, "Old bank", None, "").unwrap();
+        let inner = safe.add_group(group, "inner", None, "").unwrap();
+        safe.add_entry(inner, "Bank before", "", "").unwrap();
+        let gone = safe.add_entry(root, "Shop closed", "", "").unwrap();
+        safe.trash(group).unwrap();
+        safe.trash(gone).unwrap();
+    });
+    settings::settings()
+        .set_string("sort-order", "a-z")
+        .unwrap();
+    let (window, database) = open(app, &path);
+    let bin = database.snapshot().recycle_bin.expect("a recycle bin");
+    activate(&window, "win.db.search");
+    let search = all::<gtk::SearchEntry>(&database)
+        .into_iter()
+        .next()
+        .unwrap();
+    let type_in = |text: &str, expected: &[&str]| {
+        search.set_text(text);
+        wait_until("the results", || listed(&database) == expected);
+        spin(300);
+        assert_eq!(listed(&database), expected, "{text}");
+    };
+    const TWO: &str = "2 deleted items match. _Show them";
+    const ONE: &str = "1 deleted item matches. _Show it";
+
+    type_in("bank", &["Bank now"]);
+    assert_eq!(offered(&database).as_deref(), Some(TWO));
+    assert_eq!(marked(&database), 0);
+    shoot("search-offer");
+    offer(&database).unwrap().emit_clicked();
+    assert_eq!(listed(&database), ["Bank now", "Old bank", "Bank before"]);
+    assert_eq!(offered(&database), None);
+    assert_eq!(marked(&database), 2);
+    shoot("search-deleted");
+
+    // Another search hides them, and so does typing the same one anew.
+    type_in("ban", &["Bank now"]);
+    assert_eq!(offered(&database).as_deref(), Some(TWO));
+    offer(&database).unwrap().emit_clicked();
+    search.set_text("bank");
+    search.set_text("ban");
+    wait_until("hidden again", || listed(&database) == ["Bank now"]);
+    assert_eq!(marked(&database), 0);
+
+    // Only deleted matches: no results, and the offer.
+    type_in("shop", &[]);
+    assert!(labels(&database).iter().any(|l| l == "No Search Results"));
+    assert_eq!(offered(&database).as_deref(), Some(ONE));
+    shoot("search-only-deleted");
+    offer(&database).unwrap().emit_clicked();
+    assert_eq!(listed(&database), ["Shop closed"]);
+    assert_eq!(marked(&database), 1);
+
+    // Nothing deleted matches: no offer. Nor is the bin itself a match.
+    type_in("mail", &["Mail"]);
+    assert_eq!(offered(&database), None);
+    type_in("recycle", &[]);
+    assert_eq!(offered(&database), None);
+
+    // Leaving the search and coming back.
+    type_in("shop", &[]);
+    offer(&database).unwrap().emit_clicked();
+    activate(&window, "win.go_back");
+    assert!(!database.search_active());
+    assert_eq!(offered(&database), None);
+    activate(&window, "win.db.search");
+    type_in("shop", &[]);
+    assert_eq!(offered(&database).as_deref(), Some(ONE));
+
+    // Browsing the bin is as before, and a search from there as elsewhere.
+    database.browse(bin);
+    settle(&database);
+    assert_eq!(listed(&database), ["Old bank", "Shop closed"]);
+    assert_eq!(marked(&database), 0);
+    assert_eq!(offered(&database), None);
+    activate(&window, "win.db.search");
+    type_in("shop", &[]);
+    offer(&database).unwrap().emit_clicked();
+    assert_eq!(marked(&database), 1);
+    // The rows that stay lose their mark with the search.
+    activate(&window, "win.go_back");
+    assert_eq!(listed(&database), ["Old bank", "Shop closed"]);
+    assert_eq!(marked(&database), 0);
+
+    // By keyboard: Tab reaches the button, and so does its mnemonic.
+    activate(&window, "win.db.search");
+    type_in("bank", &["Bank now"]);
+    let button = offer(&database).unwrap();
+    search.grab_focus();
+    let where_ = || gtk::prelude::GtkWindowExt::focus(&window);
+    let mut reached = false;
+    for _ in 0..12 {
+        // The window has no focus until a keyboard appears.
+        keyboard(&["-s", "300", "-k", "Tab"]);
+        reached = where_().is_some_and(|focus| focus == *button.upcast_ref::<gtk::Widget>());
+        if reached {
+            break;
+        }
+    }
+    assert!(reached, "Tab does not reach the offer");
+    keyboard(&["-s", "300", "-k", "space"]);
+    wait_until("the deleted ones", || listed(&database).len() == 3);
+    // The button is gone, so the keyboard is on the first of what it brought.
+    let on_row = |title: &str| {
+        let mut on = false;
+        keyboard(&["-s", "200"]);
+        let row = row_of(&database, title);
+        if let Some(focus) = where_() {
+            on = focus.is_ancestor(&row) || row.is_ancestor(&focus);
+        }
+        on
+    };
+    assert!(on_row("Old bank"), "{:?}", where_());
+    type_in("shop", &[]);
+    search.grab_focus();
+    keyboard(&["-s", "300", "-M", "alt", "-k", "s", "-m", "alt"]);
+    wait_until("the deleted one", || listed(&database) == ["Shop closed"]);
+    assert!(on_row("Shop closed"), "{:?}", where_());
+    keyboard(&["-s", "200", "-k", "Return"]);
+    wait_until("the entry", || {
+        database.open_id() == Some(item(&database, "Shop closed").id)
+    });
+
+    // Locked and unlocked, nothing is shown of what was chosen.
+    activate(&window, "win.db.lock");
+    wait_until("the lock", || window.view() == View::UnlockDatabase);
+    drop(database);
+    let database = unlock(&window, PASSWORD);
+    activate(&window, "win.db.search");
+    let search = all::<gtk::SearchEntry>(&database)
+        .into_iter()
+        .next()
+        .unwrap();
+    search.set_text("shop");
+    wait_until("the offer", || offered(&database).as_deref() == Some(ONE));
+    assert!(listed(&database).is_empty());
+}
+
+fn search_entry(database: &UnlockedDatabase) -> gtk::SearchEntry {
+    all::<gtk::SearchEntry>(database)
+        .into_iter()
+        .next()
+        .unwrap()
+}
+
+/// The row on screen with this title.
+#[track_caller]
+fn row_of(database: &UnlockedDatabase, title: &str) -> gtk::Widget {
+    spin(100);
+    descendants(&database.panel())
+        .into_iter()
+        .filter(|widget| widget.is_mapped())
+        .find(|widget| {
+            widget.is::<EntryRow>() && widget.property::<String>("title") == title
+                || widget.is::<GroupRow>() && widget.property::<String>("title") == title
+        })
+        .unwrap_or_else(|| panic!("no row {title}"))
+}
+
+fn is_marked(database: &UnlockedDatabase, title: &str) -> bool {
+    all::<gtk::Label>(&row_of(database, title))
+        .into_iter()
+        .any(|label| label.label() == "Deleted" && label.is_mapped())
+}
+
+/// Two live ones, one three groups down in the bin and one at its top.
+fn pays(safe: &mut cipher_core::Safe, root: cipher_core::Uuid) {
+    safe.add_entry(root, "Pay a now", "", "live a").unwrap();
+    safe.add_entry(root, "Pay b later", "", "live b").unwrap();
+    let mut group = root;
+    let mut top = None;
+    for name in ["one", "two", "three"] {
+        group = safe.add_group(group, name, None, "").unwrap();
+        top.get_or_insert(group);
+    }
+    safe.add_entry(group, "Pay c deep", "", "dead c").unwrap();
+    let gone = safe.add_entry(root, "Pay d gone", "", "dead d").unwrap();
+    safe.trash(top.unwrap()).unwrap();
+    safe.trash(gone).unwrap();
+}
+
+const ALL: [&str; 4] = ["Pay a now", "Pay b later", "Pay c deep", "Pay d gone"];
+
+fn deleted_results_while_things_change(app: &adw::Application) {
+    let path = safe_in("search-changes", pays);
+    settings::settings()
+        .set_string("sort-order", "a-z")
+        .unwrap();
+    settings::set_save_automatically(true);
+    let (window, database) = open(app, &path);
+    let root = database.current_group();
+    let id = |title: &str| item(&database, title).id;
+    let search = search_entry(&database);
+    activate(&window, "win.db.search");
+    search.set_text("pay");
+    wait_until("the offer", || offer(&database).is_some());
+    assert_eq!(listed(&database), ["Pay a now", "Pay b later"]);
+    offer(&database).unwrap().emit_clicked();
+    assert_eq!(listed(&database), ALL);
+    assert_eq!(marked(&database), 2);
+
+    // A copy button is about its own row.
+    for (title, password) in [("Pay c deep", "dead c"), ("Pay b later", "live b")] {
+        button_tip(&row_of(&database, title), "Copy Password").emit_clicked();
+        settle(&database);
+        wait_until("the copy", || {
+            on_clipboard(&window) && clipboard_text(&window) == password
+        });
+    }
+
+    // Restored: one of the live ones, at once, with its own buttons.
+    let gone = id("Pay d gone");
+    database.apply(move |safe| safe.move_to(gone, root));
+    settle(&database);
+    assert_eq!(
+        listed(&database),
+        ["Pay a now", "Pay b later", "Pay d gone", "Pay c deep"]
+    );
+    assert!(!is_marked(&database, "Pay d gone"));
+    assert!(is_marked(&database, "Pay c deep"));
+    button_tip(&row_of(&database, "Pay d gone"), "Copy Password").emit_clicked();
+    wait_until("the copy", || clipboard_text(&window) == "dead d");
+
+    // Deleted by another device while all are listed, and one added there.
+    wait_until("the save", || !database.session().is_dirty());
+    std::thread::sleep(Duration::from_millis(1100));
+    let now = id("Pay a now");
+    let mut other = open_file(&path, Credentials::password(PASSWORD)).unwrap();
+    other.edit(|safe| {
+        safe.trash(now).unwrap();
+        safe.add_entry(root, "Pay e new", "", "live e").unwrap();
+    });
+    other.save();
+    wait_until("the change", || has_item(&database, "Pay e new"));
+    settle(&database);
+    assert_eq!(
+        listed(&database),
+        [
+            "Pay b later",
+            "Pay d gone",
+            "Pay e new",
+            "Pay a now",
+            "Pay c deep"
+        ]
+    );
+    assert!(is_marked(&database, "Pay a now") && !is_marked(&database, "Pay e new"));
+
+    // Deleted for good: the row goes, and those that stay are what they were.
+    let deep = id("Pay c deep");
+    database.apply(move |safe| safe.delete(deep));
+    settle(&database);
+    assert_eq!(marked(&database), 1);
+    button_tip(&row_of(&database, "Pay a now"), "Copy Password").emit_clicked();
+    wait_until("the copy", || clipboard_text(&window) == "live a");
+
+    // Another order is the same search.
+    settings::settings()
+        .set_string("sort-order", "z-a")
+        .unwrap();
+    wait_until("the order", || {
+        listed(&database) == ["Pay e new", "Pay d gone", "Pay b later", "Pay a now"]
+    });
+
+    // Every way out of the search hides them, also to the same text again.
+    let hidden = || {
+        assert!(!listed(&database).contains(&"Pay a now".to_owned()));
+        assert_eq!(marked(&database), 0);
+        assert_eq!(
+            offered(&database).as_deref(),
+            Some("1 deleted item matches. _Show it")
+        );
+    };
+    let again = || {
+        activate_search(&database);
+        search.set_text("pay");
+        wait_until("the results", || offer(&database).is_some());
+        hidden();
+        offer(&database).unwrap().emit_clicked();
+        assert_eq!(marked(&database), 1);
+    };
+    let leave: [(&str, &dyn Fn()); 5] = [
+        ("Escape", &|| search.emit_by_name("stop-search", &[])),
+        ("the clear button", &|| search.set_text("")),
+        ("the search button", &|| activate(&window, "win.db.search")),
+        ("another group", &|| database.browse(root)),
+        ("a new entry", &|| {
+            activate(&window, "win.db.add_entry");
+            settle(&database);
+            database.browse(root);
+        }),
+    ];
+    for (how, leave) in leave {
+        search.set_text("");
+        again();
+        leave();
+        spin(300);
+        assert_eq!(marked(&database), 0, "{how}");
+        assert_eq!(offered(&database), None, "{how}");
+    }
+
+    // Another window with another safe knows nothing of it.
+    again();
+    let second = safe_in("search-changes-2", pays);
+    let (other_window, other) = open(app, &second);
+    activate(&other_window, "win.db.search");
+    search_entry(&other).set_text("pay");
+    wait_until("the offer", || offer(&other).is_some());
+    assert_eq!(marked(&other), 0);
+}
+
+fn clipboard_text(window: &Window) -> String {
+    let text = run(window.clipboard().read_text_future());
+    text.ok().flatten().unwrap_or_default().into()
+}
+
+fn activate_search(database: &UnlockedDatabase) {
+    database.set_search_active(true);
+    spin(50);
+}
+
+fn deleted_results_selected(app: &adw::Application) {
+    let path = safe_in("search-selection", pays);
+    settings::settings()
+        .set_string("sort-order", "a-z")
+        .unwrap();
+    let (window, database) = open(app, &path);
+    let bin = database.snapshot().recycle_bin.unwrap();
+    activate_search(&database);
+    search_entry(&database).set_text("pay");
+    wait_until("the offer", || offer(&database).is_some());
+    database.set_selection_mode(true);
+    // Everything listed, and that leaves out what is not.
+    let select_all = || {
+        WidgetExt::activate_action(&window, "win.db.selection", Some(&"all".to_variant())).unwrap();
+        spin(100);
+    };
+    select_all();
+    assert!(labels(&database).iter().any(|l| l == "2 Selected"));
+    offer(&database).unwrap().emit_clicked();
+    select_all();
+    assert!(labels(&database).iter().any(|l| l == "4 Selected"));
+    assert_eq!(marked(&database), 2);
+    shoot("search-selection");
+
+    // Two would go for good, so it is asked about.
+    button_tip(&database, "Delete Selection").emit_clicked();
+    respond(&window, "cancel");
+    settle(&database);
+    assert_eq!(listed(&database), ALL);
+    button_tip(&database, "Delete Selection").emit_clicked();
+    respond(&window, "delete");
+    settle(&database);
+    assert!(!has_item(&database, "Pay c deep") && !has_item(&database, "Pay d gone"));
+    // The live ones are in the bin now, and still listed, as deleted.
+    for title in ["Pay a now", "Pay b later"] {
+        assert_eq!(item(&database, title).parent, Some(bin));
+        assert!(is_marked(&database, title));
+    }
+
+    // Undone.
+    activate(&window, "win.db.undo_delete");
+    settle(&database);
+    assert_eq!(listed(&database), ["Pay a now", "Pay b later"]);
+    assert_eq!(marked(&database), 0);
+
+    // One alone that is live is not asked about.
+    select(&database, "Pay a now");
+    button_tip(&database, "Delete Selection").emit_clicked();
+    settle(&database);
+    assert!(window.visible_dialog().is_none());
+    assert!(is_marked(&database, "Pay a now"));
+
+    // Opened from the results, a deleted one is deleted for good on request.
+    database.set_selection_mode(false);
+    let element = database.panel().store().item(1).and_downcast().unwrap();
+    database.element_activated(&element);
+    let id = item(&database, "Pay a now").id;
+    wait_until("the page", || database.entry_page().is_some());
+    settle(&database);
+    assert_eq!(database.open_id(), Some(id));
+    activate(&window, "win.element.delete");
+    respond(&window, "delete");
+    settle(&database);
+    assert!(!has_item(&database, "Pay a now"));
+}
+
+fn select(database: &UnlockedDatabase, title: &str) {
+    let store = database.panel().store();
+    (0..store.n_items())
+        .filter_map(|i| store.item(i).and_downcast::<cipher_gtk::element::Element>())
+        .find(|element| element.item().title == title)
+        .unwrap_or_else(|| panic!("{title} is not listed"))
+        .set_selected(true);
+    spin(100);
+}
+
+/// However long the title, however little room there is.
+fn deleted_results_stand_out(app: &adw::Application) {
+    let long = "A very long title of the kind that a website gives itself ".repeat(3);
+    let title = long.clone();
+    let path = safe_in("search-long", move |safe, root| {
+        safe.add_entry(root, &title, "someone@example.com", "1")
+            .unwrap();
+        let id = safe
+            .add_entry(root, &title, "someone@example.com", "2")
+            .unwrap();
+        safe.set_otp(id, "JBSWY3DPEHPK3PXP").unwrap();
+        safe.trash(id).unwrap();
+        let group = safe.add_group(root, &title, None, "").unwrap();
+        safe.trash(group).unwrap();
+    });
+    let (window, database) = open(app, &path);
+    activate_search(&database);
+    search_entry(&database).set_text("website");
+    wait_until("the offer", || offer(&database).is_some());
+    shoot("search-long-offer");
+    offer(&database).unwrap().emit_clicked();
+    // Now that the list is what is shown, its first deleted row has the focus.
+    let check = |size: &str| {
+        assert_eq!(marked(&database), 2, "{size}");
+        for mark in all::<gtk::Label>(&database.panel())
+            .into_iter()
+            .filter(|label| label.label() == "Deleted" && label.is_mapped())
+        {
+            assert!(!mark.layout().is_ellipsized());
+            let bounds = mark.compute_bounds(&window).unwrap();
+            let panel = database.panel().compute_bounds(&window).unwrap();
+            assert!(panel.contains_rect(&bounds), "{size}: {bounds:?} {panel:?}");
+            assert!(bounds.width() > 40.0);
+        }
+    };
+    check("wide");
+    shoot("search-long");
+    resize_screen(360, 640);
+    check("narrow");
+    shoot("search-long-narrow");
+    for (scheme, name) in [
+        (adw::ColorScheme::ForceDark, "search-long-dark"),
+        (adw::ColorScheme::Default, "search-long-light"),
+    ] {
+        adw::StyleManager::default().set_color_scheme(scheme);
+        shoot(name);
+    }
+    resize_screen(1280, 720);
+}
+
+/// The window fills the screen of the headless session.
+fn resize_screen(width: i32, height: i32) {
+    let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap();
+    let socket = std::fs::read_dir(runtime)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.to_string_lossy().contains("sway-ipc"))
+        .expect("sway's socket");
+    let status = std::process::Command::new("swaymsg")
+        .arg("-s")
+        .arg(socket)
+        .arg(format!("output HEADLESS-1 resolution {width}x{height}"))
+        .status();
+    assert!(status.is_ok_and(|status| status.success()), "swaymsg");
+    spin(500);
+}
+
+/// What was deleted is neither in use nor counted as if it were.
+fn counted_apart(app: &adw::Application) {
+    let path = safe_in("counts", |safe, root| {
+        safe.add_entry(root, "Live", "", "correct zebra battery 93")
+            .unwrap();
+        safe.add_entry(root, "Empty", "", "").unwrap();
+        let group = safe.add_group(root, "Group", None, "").unwrap();
+        safe.add_entry(group, "Same password", "", "correct zebra battery 93")
+            .unwrap();
+        safe.add_entry(group, "Weak", "", "1234").unwrap();
+        safe.trash(group).unwrap();
+    });
+    let (window, _database) = open(app, &path);
+    let settings = settings_of(&window);
+    let says = |title: &str| {
+        row::<adw::ActionRow>(&settings, title)
+            .subtitle()
+            .unwrap_or_default()
+    };
+    wait_until("the audit", || !says("Unique Passwords").is_empty());
+    assert_eq!(says("Unique Passwords"), "1");
+    assert_eq!(says("Reused Passwords"), "0");
+    row::<adw::ActionRow>(&settings, "No weak passwords found");
+    assert_eq!(says("Number of Entries"), "2, and 2 in the recycle bin");
+    // The root group and the bin itself.
+    assert_eq!(says("Number of Groups"), "2, and 1 in the recycle bin");
+    assert_eq!(says("Passwords"), "1, and 2 in the recycle bin");
+    settings.set_visible_page_name("report_page");
+    shoot("counted-apart");
 }
 
 fn untouched_new_entry(app: &adw::Application) {

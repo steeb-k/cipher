@@ -2,7 +2,8 @@
 
 mod features_support;
 
-use cipher_core::{ListItem, Safe, SearchOptions, SortOrder, Time, TimeField, Uuid};
+use cipher_core::xml::{Element, Node};
+use cipher_core::{ListItem, Safe, SearchOptions, SortOrder, Time, TimeField, Trashed, Uuid};
 use features_support::{entry, new_safe, root};
 
 fn names(safe: &Safe, items: &[ListItem]) -> Vec<String> {
@@ -126,6 +127,100 @@ fn the_recycle_bin_can_be_left_out_of_a_search() {
     };
     assert_eq!(find(true), [ListItem::Entry(id)]);
     assert!(find(false).is_empty());
+    let default = safe.search(
+        "old thing",
+        SortOrder::OldestFirst,
+        SearchOptions::default(),
+    );
+    assert!(default.is_empty());
+}
+
+fn set_meta(safe: &mut Safe, key: &str, value: &str) {
+    let meta = safe.document_mut().root.child_mut("Meta").unwrap();
+    if meta.child(key).is_none() {
+        meta.children.push(Node::Element(Element::new(key)));
+    }
+    meta.child_mut(key).unwrap().set_text(value);
+}
+
+/// Which group is the bin is what the safe says, not a name or a flag.
+#[test]
+fn the_recycle_bin_is_the_group_that_the_safe_names() {
+    let mut safe = new_safe();
+    let top = root(&safe);
+    let other = safe.add_group(top, "Recycle Bin", None, "").unwrap();
+    let kept = entry(&mut safe, other, "thing kept", "", "");
+    let gone = entry(&mut safe, top, "thing gone", "", "");
+    safe.trash(gone).unwrap();
+    let bin = safe.recycle_bin().unwrap();
+    assert_ne!(bin, other);
+    safe.set_name(bin, "Old things").unwrap();
+    let search = |safe: &Safe| safe.search_with_deleted("thing", SortOrder::OldestFirst);
+    let apart = |safe: &Safe| {
+        let results = search(safe);
+        assert_eq!(results.found, [ListItem::Entry(kept)]);
+        // The bin matches too, and is not a result.
+        assert_eq!(results.deleted, [ListItem::Entry(gone)]);
+    };
+    apart(&safe);
+    // Switched off, it still holds what was deleted before.
+    set_meta(&mut safe, "RecycleBinEnabled", "False");
+    apart(&safe);
+    // One that is not there, none, or the root group: nothing is deleted.
+    let missing = Uuid([7; 16]).encode();
+    let none = Uuid::NIL.encode();
+    for id in [missing, none, String::new(), "?".into(), top.encode()] {
+        set_meta(&mut safe, "RecycleBinUUID", &id);
+        assert_eq!(safe.recycle_bin(), None, "{id}");
+        assert!(safe.recycled_ids().is_empty());
+        let results = search(&safe);
+        assert_eq!((results.found.len(), results.deleted.len()), (3, 0), "{id}");
+    }
+}
+
+/// Otherwise every entry would be in the bin already, and deleted for good.
+#[test]
+fn deleting_recycles_also_if_the_root_group_is_named_as_the_bin() {
+    let mut safe = new_safe();
+    let top = root(&safe);
+    let id = entry(&mut safe, top, "thing", "", "");
+    set_meta(&mut safe, "RecycleBinUUID", &top.encode());
+    assert_eq!(safe.trash(id).unwrap(), Trashed::Recycled);
+    assert!(safe.entry(id).is_some());
+    assert_eq!(safe.parent_of(id), safe.recycle_bin());
+}
+
+#[test]
+fn deleted_matches_are_kept_apart_at_any_depth() {
+    let mut safe = new_safe();
+    let top = root(&safe);
+    let live = entry(&mut safe, top, "bin live", "", "");
+    // With no recycle bin there is nothing to keep apart.
+    let all = safe.search_with_deleted("bin", SortOrder::OldestFirst);
+    assert_eq!(all.found, [ListItem::Entry(live)]);
+    assert!(all.deleted.is_empty());
+
+    let outer = safe.add_group(top, "bin outer", None, "").unwrap();
+    let inner = safe.add_group(outer, "bin inner", None, "").unwrap();
+    let deep = entry(&mut safe, inner, "bin deep", "", "");
+    let shallow = entry(&mut safe, top, "bin shallow", "", "");
+    safe.trash(outer).unwrap();
+    safe.trash(shallow).unwrap();
+    // "bin" is also in the name of the recycle bin, which is in neither list.
+    let results = safe.search_with_deleted("bin", SortOrder::OldestFirst);
+    assert_eq!(results.found, [ListItem::Entry(live)]);
+    let mut deleted = results.deleted.clone();
+    deleted.sort_by_key(|item| format!("{item:?}"));
+    let mut expected = vec![
+        ListItem::Group(outer),
+        ListItem::Group(inner),
+        ListItem::Entry(deep),
+        ListItem::Entry(shallow),
+    ];
+    expected.sort_by_key(|item| format!("{item:?}"));
+    assert_eq!(deleted, expected);
+    let default = safe.search("bin", SortOrder::OldestFirst, SearchOptions::default());
+    assert_eq!(default, [ListItem::Entry(live)]);
 }
 
 #[test]

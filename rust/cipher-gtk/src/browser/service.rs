@@ -38,6 +38,8 @@ const CONNECT_DELAY: Duration = Duration::from_millis(1000);
 const MAX_REFUSED: usize = 3;
 const REFUSED_WITHIN: Duration = Duration::from_secs(600);
 const QUIET_TIME: Duration = Duration::from_secs(600);
+/// While requests are refused, the user is told of one at most this often.
+const NOTICE_EVERY: Duration = Duration::from_secs(5);
 
 /// What the connection threads read.
 #[derive(Default)]
@@ -86,6 +88,8 @@ struct Questions {
     refused: VecDeque<Instant>,
     /// Until when nothing is asked.
     quiet_until: Option<Instant>,
+    /// When the user was last told that requests are refused.
+    noticed: Option<Instant>,
 }
 
 thread_local! {
@@ -225,6 +229,7 @@ pub fn set_quiet_time(time: Option<Duration>) {
     QUESTIONS.with_borrow_mut(|questions| {
         questions.refused.clear();
         questions.quiet_until = None;
+        questions.noticed = None;
     });
 }
 
@@ -464,11 +469,36 @@ fn count_refusal(window: &Window) {
     });
     if let Some(refused) = refused {
         log::warn!("Too many requests to pair a browser; refusing them for a while");
-        drop(refused);
-        window.send_notification(&gettext(
-            "Too many requests to connect a browser. New ones are refused for a while. Try again later.",
-        ));
+        for waiting in refused {
+            waiting.answer.refuse_for_now();
+        }
+        tell_of_refusing(window);
     }
+}
+
+fn tell_of_refusing(window: &Window) {
+    QUESTIONS.with_borrow_mut(|questions| questions.noticed = Some(Instant::now()));
+    window.send_notification(&gettext(
+        "Too many requests to connect a browser. New ones are refused for a while. Try again later.",
+    ));
+}
+
+/// Turn a request away while the user is left alone, and say so, though not
+/// for every one of a flood. The window is not brought forward.
+fn turn_away(waiting: Waiting) {
+    log::info!("Refused to pair a browser without asking");
+    let due = QUESTIONS.with_borrow(|questions| {
+        questions
+            .noticed
+            .is_none_or(|then| then.elapsed() >= NOTICE_EVERY)
+    });
+    if let Some(window) = application()
+        .filter(|_| due)
+        .and_then(|app| window_of(&app, &waiting.safe))
+    {
+        tell_of_refusing(&window);
+    }
+    waiting.answer.refuse_for_now();
 }
 
 /// `false` if there is nothing to ask anymore: browsers are not served, or the
@@ -630,8 +660,8 @@ impl Frontend for Shared {
                 questions.waiting.push_back(waiting);
                 None
             });
-            if refused.is_some() {
-                log::info!("Refused to pair a browser without asking");
+            if let Some(refused) = refused {
+                turn_away(refused);
                 return;
             }
             show_next_question();

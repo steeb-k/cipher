@@ -397,17 +397,28 @@ impl DatabaseSettingsDialog {
     fn fill_statistics(&self, database: &UnlockedDatabase) {
         let imp = self.imp();
         let snapshot = database.snapshot();
+        // What was deleted is not among the rest, here neither. The bin itself
+        // is a group like any other.
+        let count = |items: &mut dyn Iterator<Item = &crate::safe::Item>| {
+            let (deleted, live): (Vec<_>, Vec<_>) = items
+                .map(|item| item.id)
+                .partition(|id| snapshot.is_deleted(*id) && Some(*id) != snapshot.recycle_bin);
+            if deleted.is_empty() {
+                return live.len().to_string();
+            }
+            // Translators: how many there are in the safe, as in "12, and 3
+            // in the recycle bin".
+            gettext("{count}, and {deleted} in the recycle bin")
+                .replace("{count}", &live.len().to_string())
+                .replace("{deleted}", &deleted.len().to_string())
+        };
         imp.n_entries_row
-            .set_subtitle(&snapshot.entries().count().to_string());
+            .set_subtitle(&count(&mut snapshot.entries()));
         imp.n_groups_row
-            .set_subtitle(&snapshot.groups().count().to_string());
-        imp.n_passwords_row.set_subtitle(
-            &snapshot
-                .entries()
-                .filter(|entry| entry.has_password)
-                .count()
-                .to_string(),
-        );
+            .set_subtitle(&count(&mut snapshot.groups()));
+        imp.n_passwords_row.set_subtitle(&count(
+            &mut snapshot.entries().filter(|entry| entry.has_password),
+        ));
     }
 
     fn fill_details(&self, database: &UnlockedDatabase) {
